@@ -223,7 +223,15 @@ async function dumpDatabase(env: BackupEnv, day: string): Promise<number> {
     if (lines.length || part === 0) await flush();
     parts[table] = part;
   }
-  await env.BACKUP.put(`${DATABASE}${day}/schema.sql`, schema.results.map((row) => `${row.sql};`).join('\n\n'), {
+  // Restorable order: tables, indexes, views, then triggers last. Triggers must be created AFTER the rows are
+  // loaded (a trigger can refuse rows that were valid when written), so a restore runs everything above the
+  // marker line, loads the NDJSON rows, then runs the rest.
+  const rank = (type: string) => ({ table: 0, index: 1, view: 2, trigger: 3 })[type] ?? 4;
+  const ordered = [...schema.results].sort((a, b) => rank(a.type) - rank(b.type));
+  const statements = ordered.map((row) => `${row.sql};`);
+  const firstTrigger = ordered.findIndex((row) => row.type === 'trigger');
+  if (firstTrigger >= 0) statements.splice(firstTrigger, 0, '-- stanchion: load the table rows now, the triggers below are created after the data');
+  await env.BACKUP.put(`${DATABASE}${day}/schema.sql`, statements.join('\n\n'), {
     httpMetadata: { contentType: 'application/sql' },
   });
   // Written last: its presence means the day's dump is complete.

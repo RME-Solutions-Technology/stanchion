@@ -167,6 +167,8 @@ rm restore.bin
 
 The NDJSON dump is a last-resort, readable copy of every table (for example after a deleted D1 database, or outside the Time Travel window): rebuild the schema from `schema.sql` into a **new** database and import the rows, then validate before pointing any application at it.
 
+Order matters. From the version that writes the marker line `-- stanchion: load the table rows now`, `schema.sql` lists tables, indexes and views first and triggers last. Run everything above the marker, load the rows from `tables/<name>/part-*.ndjson`, then run the rest (the triggers). Loading rows with the triggers already in place can refuse valid rows. Dumps written before that version list indexes before the tables they need, so they do not apply to an empty database as they are: run the `CREATE TABLE` statements first, then the `CREATE INDEX` and `CREATE VIEW` ones, load the rows, then run the `CREATE TRIGGER` ones last (copy each group into its own file with a text editor or a short script). Defer foreign-key checks while loading (`PRAGMA defer_foreign_keys = on`) and check the row counts against `complete.json` afterwards.
+
 Rehearse a restore on preview resources first: point a second copy of the Worker at the preview bucket and a preview backup bucket, let it run, delete a test object from the preview bucket, restore it, and compare checksums.
 
 #### Link checks against a phishing-domain list
