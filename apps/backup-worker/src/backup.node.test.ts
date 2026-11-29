@@ -201,7 +201,14 @@ describe('database dump', () => {
     expect(JSON.parse(limits[1202])).toMatchObject({ key: 'key-01202', count: 1 });
     expect(JSON.parse(limits[0])).not.toHaveProperty('__stanchion_rowid');
     expect(backup.objects.get('d1/2026-10-31/tables/mailboxes/part-00001.ndjson')!.body).toContain('team@example.test');
-    expect(backup.objects.get('d1/2026-10-31/schema.sql')!.body).toContain('CREATE TRIGGER');
+    const schemaSql = backup.objects.get('d1/2026-10-31/schema.sql')!.body;
+    expect(schemaSql).toContain('CREATE TRIGGER');
+    // Restorable order: no trigger or index before the last table; triggers come after the marker line.
+    const lastTable = schemaSql.lastIndexOf('CREATE TABLE');
+    expect(schemaSql.indexOf('CREATE TRIGGER')).toBeGreaterThan(lastTable);
+    if (schemaSql.includes('CREATE INDEX')) expect(schemaSql.indexOf('CREATE INDEX')).toBeGreaterThan(schemaSql.indexOf('CREATE TABLE'));
+    expect(schemaSql.indexOf('-- stanchion: load the table rows now')).toBeGreaterThan(-1);
+    expect(schemaSql.indexOf('-- stanchion: load the table rows now')).toBeLessThan(schemaSql.indexOf('CREATE TRIGGER'));
 
     expect((await runBackup(env, DAY)).databaseTables).toBeNull();
     expect((await runBackup(env, later(1))).databaseTables).toBeGreaterThan(20);
