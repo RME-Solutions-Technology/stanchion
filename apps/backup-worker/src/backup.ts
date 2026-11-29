@@ -230,7 +230,7 @@ async function dumpDatabase(env: BackupEnv, day: string): Promise<number> {
   const ordered = [...schema.results].sort((a, b) => rank(a.type) - rank(b.type));
   const statements = ordered.map((row) => `${row.sql};`);
   const firstTrigger = ordered.findIndex((row) => row.type === 'trigger');
-  if (firstTrigger >= 0) statements.splice(firstTrigger, 0, '-- stanchion: load the table rows now; the triggers below are created after the data');
+  if (firstTrigger >= 0) statements.splice(firstTrigger, 0, '-- stanchion: load the table rows now, the triggers below are created after the data');
   await env.BACKUP.put(`${DATABASE}${day}/schema.sql`, statements.join('\n\n'), {
     httpMetadata: { contentType: 'application/sql' },
   });

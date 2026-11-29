@@ -203,12 +203,16 @@ describe('database dump', () => {
     expect(backup.objects.get('d1/2026-10-31/tables/mailboxes/part-00001.ndjson')!.body).toContain('team@example.test');
     const schemaSql = backup.objects.get('d1/2026-10-31/schema.sql')!.body;
     expect(schemaSql).toContain('CREATE TRIGGER');
-    // Restorable order: no trigger or index before the last table; triggers come after the marker line.
-    const lastTable = schemaSql.lastIndexOf('CREATE TABLE');
-    expect(schemaSql.indexOf('CREATE TRIGGER')).toBeGreaterThan(lastTable);
-    if (schemaSql.includes('CREATE INDEX')) expect(schemaSql.indexOf('CREATE INDEX')).toBeGreaterThan(schemaSql.indexOf('CREATE TABLE'));
-    expect(schemaSql.indexOf('-- stanchion: load the table rows now')).toBeGreaterThan(-1);
-    expect(schemaSql.indexOf('-- stanchion: load the table rows now')).toBeLessThan(schemaSql.indexOf('CREATE TRIGGER'));
+    // Restorable order: every table, then indexes, then views, then the marker, then only triggers.
+    const kinds = schemaSql.split(/\n\n/).map((part) => (part.startsWith('-- stanchion: load the table rows now') ? 'marker'
+      : /^CREATE (UNIQUE )?INDEX/i.test(part) ? 'index' : /^CREATE TABLE/i.test(part) ? 'table'
+      : /^CREATE VIEW/i.test(part) ? 'view' : /^CREATE TRIGGER/i.test(part) ? 'trigger' : 'other'));
+    expect(kinds).not.toContain('other');
+    const rankOf = { table: 0, index: 1, view: 2, marker: 3, trigger: 4, other: 5 } as const;
+    const ranks = kinds.map((kind) => rankOf[kind as keyof typeof rankOf]);
+    expect(ranks).toEqual([...ranks].sort((x, y) => x - y));
+    expect(kinds.filter((kind) => kind === 'marker')).toHaveLength(1);
+    expect(kinds[kinds.indexOf('marker') + 1]).toBe('trigger');
 
     expect((await runBackup(env, DAY)).databaseTables).toBeNull();
     expect((await runBackup(env, later(1))).databaseTables).toBeGreaterThan(20);
