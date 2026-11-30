@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runBackup, type BackupEnv } from './backup';
+import { createHash } from 'node:crypto';
+import { runBackup, selectList, type BackupEnv } from './backup';
 import { SAFE_NAME, buildStatements, readDump, sqlLiteral } from '../../../scripts/restore-d1.mjs';
 
 // The round trip runs on a REAL D1 (wrangler's local workerd/miniflare engine), not a hand-made stand-in:
@@ -149,6 +150,16 @@ describe('restore round trip on a real D1', () => {
   }, 120_000);
 });
 
+describe('dump SELECT list', () => {
+  it('never calls a SQL function with more than 16 arguments, however wide the table (D1 allows 32)', () => {
+    const list = selectList(Array.from({ length: 100 }, (_, index) => `c${index}`));
+    const groups = list.split('json_array(').slice(1).map((text) => text.slice(0, text.indexOf(') AS "__stanchion_kinds_')));
+    for (const group of groups) expect(group.split("CASE typeof(").length - 1).toBeLessThanOrEqual(16);
+    expect(groups.reduce((sum, group) => sum + group.split("CASE typeof(").length - 1, 0)).toBe(100);
+    expect(list.match(/AS "__stanchion_kinds_\d+"/g)).toHaveLength(7);
+  });
+});
+
 describe('restore script refusals', () => {
   const folder = (files: Record<string, string>) => {
     const dir = mkdtempSync(join(tmpdir(), 'stanchion-refuse-'));
@@ -158,7 +169,13 @@ describe('restore script refusals', () => {
     }
     return dir;
   };
-  const good = (extra: Record<string, unknown> = {}) => JSON.stringify({ format: 2, day: '2026-12-01', tables: ['t'], parts: { t: 1 }, rows: { t: 1 }, sha256: { t: 'x' }, ...extra });
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+  const SCHEMA = 'CREATE TABLE t (a INTEGER);';
+  const PART = '{"v":{"a":1}}\n';
+  const good = (extra: Record<string, unknown> = {}) => JSON.stringify({
+    format: 2, day: '2026-12-01', tables: ['t'], parts: { t: 1 }, rows: { t: 1 }, partSha256: { t: [sha(PART)] }, sha256: { t: sha(sha(PART)) }, schemaSha256: sha(SCHEMA), ...extra,
+  });
+  const files = (extra: Record<string, string> = {}, complete = good()) => ({ 'complete.json': complete, 'schema.sql': SCHEMA, 'tables/t/part-00001.ndjson': PART, ...extra });
 
   it('refuses a folder with no complete.json', () => {
     expect(() => readDump(folder({ 'schema.sql': '' }))).toThrow(/no complete\.json/);
@@ -167,14 +184,26 @@ describe('restore script refusals', () => {
     expect(() => readDump(folder({ 'complete.json': good({ format: 3 }), 'schema.sql': '' }))).toThrow(/format 3 is not known/);
     expect(() => readDump(folder({ 'complete.json': JSON.stringify({ day: 'd', tables: [], parts: {} }), 'schema.sql': '' }))).toThrow(/no format number/);
   });
-  it('refuses a missing part, a wrong row count and a wrong hash', () => {
-    expect(() => readDump(folder({ 'complete.json': good(), 'schema.sql': '' }))).toThrow(/missing part 1/);
-    expect(() => readDump(folder({ 'complete.json': good({ rows: { t: 2 } }), 'schema.sql': '', 'tables/t/part-00001.ndjson': '{"v":{"a":1}}\n' }))).toThrow(/recorded 2/);
-    expect(() => readDump(folder({ 'complete.json': good(), 'schema.sql': '', 'tables/t/part-00001.ndjson': '{"v":{"a":1}}\n' }))).toThrow(/SHA-256/);
+  it('accepts a good dump', () => {
+    expect(readDump(folder(files())).tables.t).toHaveLength(1);
+  });
+  it('refuses a missing part, a wrong row count, a changed part, a changed schema and a table list that differs from the schema', () => {
+    expect(() => readDump(folder({ 'complete.json': good(), 'schema.sql': SCHEMA }))).toThrow(/missing part 1/);
+    expect(() => readDump(folder(files({}, good({ rows: { t: 2 } }))))).toThrow(/recorded 2/);
+    expect(() => readDump(folder(files({ 'tables/t/part-00001.ndjson': '{"v":{"a":2}}\n' })))).toThrow(/part 1 of table t does not match/);
+    expect(() => readDump(folder(files({ 'schema.sql': `${SCHEMA}
+
+CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END;` })))).toThrow(/schema\.sql does not match/);
+    expect(() => readDump(folder(files({}, good({ tables: ['t', 'u'], parts: { t: 1, u: 0 } }))))).toThrow(/differ/);
+    expect(() => readDump(folder(files({}, good({ sha256: { t: 'x' } }))))).toThrow(/does not match its recorded SHA-256/);
+  });
+  it('refuses a table name that could leave the folder', () => {
+    expect(() => readDump(folder(files({}, good({ tables: ['../x'] }))))).toThrow(/odd table name|differ/);
   });
   it('only names a new database that cannot be mistaken for production', () => {
     expect(SAFE_NAME.test('stanchion-drill-2026-12-01-scratch')).toBe(true);
-    expect(SAFE_NAME.test('stanchion-db')).toBe(false);
+    expect(SAFE_NAME.test('cmail-restore-test')).toBe(true);
+    for (const name of ['stanchion-db', 'cmail-rme-db', 'stanchion-db-restore-test', 'x-scratch & del', 'stanchion-drill-', 'stanchion-drill-a b']) expect(SAFE_NAME.test(name)).toBe(false);
   });
   it('writes safe literals and rejects bad ones', () => {
     expect(sqlLiteral("it's")).toBe("'it''s'");
@@ -182,5 +211,6 @@ describe('restore script refusals', () => {
     expect(sqlLiteral('-9223372036854775808', 'i')).toBe('-9223372036854775808');
     expect(() => sqlLiteral("00'; DROP TABLE users; --", 'b')).toThrow();
     expect(() => sqlLiteral('1; DROP TABLE users', 'i')).toThrow();
+    expect(() => sqlLiteral('a\0b')).toThrow(/NUL/);
   });
 });
