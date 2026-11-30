@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
-import { mailRejectCode, recordUsage, statusClass, type UsageDataset } from './usage.ts';
+import { mailRejectCode, recordUsage, resetUsageLogForTests, statusClass, type UsageDataset } from './usage.ts';
 
 function fake() {
   const points: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
@@ -25,6 +25,37 @@ describe('recordUsage', () => {
   it('never throws when the dataset throws', () => {
     const dataset: UsageDataset = { writeDataPoint: () => { throw new Error('boom'); } };
     assert.doesNotThrow(() => recordUsage({ USAGE: dataset }, { name: 'x', outcome: 'ok', status: 200 }));
+  });
+
+  it('says once that the binding is missing, never per request, with fixed words only', (t) => {
+    resetUsageLogForTests();
+    const warn = t.mock.method(console, 'warn', () => {});
+    for (let i = 0; i < 5; i++) recordUsage({ NOT_USAGE: 1 }, { name: 'bob@example.test', outcome: 'ok', status: 200 });
+    recordUsage(undefined, { name: 'x', outcome: 'ok', status: 200 });
+    assert.equal(warn.mock.callCount(), 1);
+    assert.equal(warn.mock.calls[0].arguments.length, 1);
+    assert.equal(warn.mock.calls[0].arguments[0], 'stanchion usage: USAGE binding is missing, so no usage events are recorded');
+  });
+
+  it('logs a failed write at most once a minute, with the error type only', (t) => {
+    resetUsageLogForTests();
+    const error = t.mock.method(console, 'error', () => {});
+    const dataset: UsageDataset = { writeDataPoint: () => { throw new TypeError('secret@example.test says hi'); } };
+    for (let i = 0; i < 5; i++) recordUsage({ USAGE: dataset }, { name: 'x', outcome: 'ok', status: 200 });
+    assert.equal(error.mock.callCount(), 1);
+    const line = String(error.mock.calls[0].arguments[0]);
+    assert.equal(line, 'stanchion usage: a usage write failed (TypeError)');
+    assert.equal(error.mock.calls[0].arguments.length, 1);
+    assert.ok(!line.includes('example.test'));
+  });
+
+  it('does not log when a write works', (t) => {
+    resetUsageLogForTests();
+    const warn = t.mock.method(console, 'warn', () => {});
+    const error = t.mock.method(console, 'error', () => {});
+    const { dataset } = fake();
+    recordUsage({ USAGE: dataset }, { name: 'x', outcome: 'ok', status: 200 });
+    assert.equal(warn.mock.callCount() + error.mock.callCount(), 0);
   });
 
   it('replaces a free-text or over-long name with other', () => {

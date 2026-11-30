@@ -647,7 +647,9 @@ describe('pre-reservation write amplification', () => {
       });
 
       expect(observed.setReject).not.toHaveBeenCalled();
-      expect(warn).toHaveBeenCalledExactlyOnceWith('Inbound native rate-limit threshold observed');
+      // The one-time "usage binding is missing" line may land here, depending on test order.
+      const alerts = warn.mock.calls.filter((call) => call[0] !== 'stanchion usage: USAGE binding is missing, so no usage events are recorded');
+      expect(alerts).toEqual([['Inbound native rate-limit threshold observed']]);
       expect(actorLimiter.limit).toHaveBeenCalledTimes(1);
       expect(actorLimiter.limit.mock.calls[0]?.[0]?.key).toMatch(/^actor:[a-f0-9]{64}$/);
       expect(actorLimiter.limit.mock.calls[0]?.[0]?.key).not.toContain('sender@example.test');
