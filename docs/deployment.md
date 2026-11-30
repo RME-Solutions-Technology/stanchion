@@ -169,6 +169,17 @@ The NDJSON dump is a last-resort, readable copy of every table (for example afte
 
 Order matters. From the version that writes the marker line `-- stanchion: load the table rows now`, `schema.sql` lists tables, indexes and views first and triggers last. Run everything above the marker, load the rows from `tables/<name>/part-*.ndjson`, then run the rest (the triggers). Loading rows with the triggers already in place can refuse valid rows. Dumps written before that version list indexes before the tables they need, so they do not apply to an empty database as they are: run the `CREATE TABLE` statements first, then the `CREATE INDEX` and `CREATE VIEW` ones, load the rows, then run the `CREATE TRIGGER` ones last (copy each group into its own file with a text editor or a short script). Defer foreign-key checks while loading (`PRAGMA defer_foreign_keys = on`) and check the row counts against `complete.json` afterwards.
 
+**Restore script.** `scripts/restore-d1.mjs` does the steps above for you, from a dump folder you have downloaded (copy the whole `d1/<day>/` prefix to a local folder, for example with `rclone copy`, outside this checkout):
+
+```sh
+node scripts/restore-d1.mjs --dir ../stanchion-backups/d1-YYYY-MM-DD --db stanchion-drill-YYYY-MM-DD-scratch --dry-run
+node scripts/restore-d1.mjs --dir ../stanchion-backups/d1-YYYY-MM-DD --db stanchion-drill-YYYY-MM-DD-scratch
+```
+
+It restores only into a new, empty database whose name contains `scratch`, `recovery`, `restore` or `drill`, so it can't overwrite production. Create that database first. Wrangler reads `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the environment; the script never takes a token as an argument. Before sending anything it checks the dump: `complete.json` present, a format number it knows (`format: 2`), every part present, and each table's row count and SHA-256 against the values written when the dump was made. After loading it reads every table's row count back. Delete the scratch database when you are done.
+
+**Dump format 2** keeps every value exact: a BLOB is written as hex and an integer beyond 2^53 as its digits, because D1 returns a BLOB as a list of numbers and rounds large integers. Each row line is `{"v":{column:value},"k":{column:"b"|"i"}}` (`k` only when a row has a BLOB or large integer). `complete.json` also records `startedAt`, `completedAt`, `rows` and `sha256` per table. A dump made before format 2 has no `format` number: the script refuses it unless you pass `--legacy-ok` (rows load, counts only, no hashes).
+
 Rehearse a restore on preview resources first: point a second copy of the Worker at the preview bucket and a preview backup bucket, let it run, delete a test object from the preview bucket, restore it, and compare checksums.
 
 #### Link checks against a phishing-domain list

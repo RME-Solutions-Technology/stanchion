@@ -1,0 +1,186 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runBackup, type BackupEnv } from './backup';
+import { SAFE_NAME, buildStatements, readDump, sqlLiteral } from '../../../scripts/restore-d1.mjs';
+
+// The round trip runs on a REAL D1 (wrangler's local workerd/miniflare engine), not a hand-made stand-in:
+// D1 hands a BLOB back as an array of numbers and a big integer as a rounded float, and that is exactly
+// what a dump has to survive.
+const HERE = dirname(fileURLToPath(import.meta.url));
+const MIGRATIONS = resolve(HERE, '../../../packages/shared/migrations');
+
+function memoryBucket() {
+  const objects = new Map<string, { body: string; etag: string; httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string> }>();
+  let version = 0;
+  const asObject = (key: string) => {
+    const value = objects.get(key)!;
+    return { key, size: value.body.length, etag: value.etag, httpMetadata: value.httpMetadata, customMetadata: value.customMetadata ?? {} };
+  };
+  return {
+    objects,
+    async list({ prefix = '', cursor, limit = 1000 }: R2ListOptions = {}) {
+      const keys = [...objects.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const start = cursor ? Number(cursor) : 0;
+      const truncated = start + limit < keys.length;
+      return { objects: keys.slice(start, start + limit).map(asObject), truncated, cursor: truncated ? String(start + limit) : undefined, delimitedPrefixes: [] };
+    },
+    async get(key: string) {
+      if (!objects.has(key)) return null;
+      const value = objects.get(key)!;
+      return { ...asObject(key), body: new Blob([value.body]).stream(), text: async () => value.body };
+    },
+    async head(key: string) { return objects.has(key) ? asObject(key) : null; },
+    async put(key: string, body: string | ReadableStream, options: R2PutOptions = {}) {
+      const text = typeof body === 'string' ? body : await new Response(body).text();
+      version += 1;
+      objects.set(key, { body: text, etag: `etag-${version}`, httpMetadata: options.httpMetadata as R2HTTPMetadata, customMetadata: options.customMetadata });
+    },
+    async delete(keys: string | string[]) { for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key); },
+  };
+}
+
+/** The app's real schema (every migration, in order) as one statement per object, read out of a real SQLite. */
+function appSchema(): string[] {
+  const sqlite = new DatabaseSync(':memory:');
+  for (const file of readdirSync(MIGRATIONS).filter((name) => name.endsWith('.sql')).sort()) sqlite.exec(readFileSync(resolve(MIGRATIONS, file), 'utf8'));
+  const rows = sqlite.prepare("SELECT type, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").all() as { type: string; sql: string }[];
+  const rank = (type: string) => ({ table: 0, index: 1, view: 2, trigger: 3 })[type] ?? 4;
+  return rows.sort((a, b) => rank(a.type) - rank(b.type)).map((row) => row.sql);
+}
+
+let proxy: { env: { SOURCE_DB: D1Database; TARGET_DB: D1Database }; dispose(): Promise<void> } | undefined;
+let work = '';
+
+beforeAll(async () => {
+  work = mkdtempSync(join(tmpdir(), 'stanchion-restore-test-'));
+  writeFileSync(join(work, 'wrangler.toml'), [
+    'name = "restore-test"', 'compatibility_date = "2026-01-01"',
+    '[[d1_databases]]', 'binding = "SOURCE_DB"', 'database_name = "src"', 'database_id = "00000000-0000-0000-0000-000000000001"',
+    '[[d1_databases]]', 'binding = "TARGET_DB"', 'database_name = "dst"', 'database_id = "00000000-0000-0000-0000-000000000002"',
+  ].join('\n'));
+  const { getPlatformProxy } = await import('wrangler');
+  proxy = await getPlatformProxy({ configPath: join(work, 'wrangler.toml'), persist: false }) as unknown as typeof proxy;
+}, 120_000);
+
+afterAll(async () => {
+  await proxy?.dispose();
+  if (work) rmSync(work, { recursive: true, force: true });
+});
+
+const DAY = new Date('2026-12-01T03:23:00Z');
+
+/** Write one dump's files from the backup bucket to a local folder, like downloading d1/<day>/. */
+function download(bucket: ReturnType<typeof memoryBucket>, day: string): string {
+  const dir = mkdtempSync(join(work, 'dump-'));
+  for (const [key, value] of bucket.objects) {
+    if (!key.startsWith(`d1/${day}/`)) continue;
+    const target = join(dir, key.slice(`d1/${day}/`.length));
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, value.body);
+  }
+  return dir;
+}
+
+describe('restore round trip on a real D1', () => {
+  it('survives NULL, BLOB, integers past 2^53, awkward text, empty tables and a WITHOUT ROWID table, value for value', async () => {
+    const source = proxy!.env.SOURCE_DB;
+    const target = proxy!.env.TARGET_DB;
+    for (const sql of appSchema()) await source.prepare(sql).run();
+    await source.prepare('CREATE TABLE drill_norowid (code TEXT PRIMARY KEY, payload BLOB, big INTEGER) WITHOUT ROWID').run();
+    await source.prepare('CREATE TABLE drill_empty (id INTEGER PRIMARY KEY, note TEXT)').run();
+    const nasty = 'line one\nline "two" with \'quotes\', a ; semicolon, -- a comment, and \\ backslash é中😀';
+    await source.prepare("INSERT INTO mailboxes (id, address, type, display_name) VALUES ('mb-1', 'team@example.test', 'shared', ?)").bind(nasty).run();
+    await source.prepare("INSERT INTO mailboxes (id, address, type, display_name) VALUES ('mb-2', 'other@example.test', 'shared', '')").run();
+    // A BLOB and a big integer stored in columns SQLite lets hold anything.
+    await source.prepare("INSERT INTO org_settings (key, value) VALUES ('blob', ?)").bind(new Uint8Array([0, 1, 2, 255, 128]).buffer).run();
+    await source.prepare("INSERT INTO org_settings (key, value) VALUES ('emptyblob', ?)").bind(new Uint8Array([]).buffer).run();
+    await source.prepare("INSERT INTO org_settings (key, value) VALUES ('textlookingblob', 'x''00ff''')").run();
+    await source.prepare("INSERT INTO rate_limits (key, count, expires_at) VALUES ('big', 9223372036854775807, -9223372036854775808)").run();
+    await source.prepare("INSERT INTO rate_limits (key, count, expires_at) VALUES ('edge', 9007199254740993, 9007199254740991)").run();
+    await source.prepare("INSERT INTO rate_limits (key, count, expires_at) VALUES ('real', 1.5, 1e300)").run();
+    await source.prepare("INSERT INTO drill_norowid VALUES ('a', x'deadbeef', 9223372036854775806), ('b', NULL, NULL)").run();
+
+    const bucket = memoryBucket();
+    const env = { SOURCE: memoryBucket(), BACKUP: bucket, DB: source } as unknown as BackupEnv;
+    expect(await runBackup(env, DAY)).toMatchObject({ databaseError: null });
+    const dir = download(bucket, '2026-12-01');
+
+    // Load into the second, empty D1 the way a restore does: schema above the marker, rows, then triggers.
+    const dump = readDump(dir);
+    const { before, inserts, after } = buildStatements(dump);
+    expect(inserts.length).toBeGreaterThan(8);
+    await target.batch([target.prepare('PRAGMA defer_foreign_keys = on'), ...[...before, ...inserts, ...after].map((sql) => target.prepare(sql))]);
+
+    // Value for value, read back with typeof and hex so nothing is rounded on the way.
+    const read = async (sql: string) => (await target.prepare(sql).all()).results;
+    expect(await read("SELECT display_name FROM mailboxes WHERE id = 'mb-1'")).toEqual([{ display_name: nasty }]);
+    expect(await read("SELECT typeof(owner_user_id) AS t FROM mailboxes WHERE id = 'mb-2'")).toEqual([{ t: 'null' }]);
+    expect(await read("SELECT typeof(value) AS t, hex(value) AS h FROM org_settings WHERE key IN ('blob', 'emptyblob', 'textlookingblob') ORDER BY key")).toEqual([
+      { t: 'blob', h: '000102FF80' }, { t: 'blob', h: '' }, { t: 'text', h: '78273030666627' },
+    ]);
+    expect(await read("SELECT CAST(count AS TEXT) AS c, CAST(expires_at AS TEXT) AS e, typeof(count) AS t FROM rate_limits WHERE key = 'big'")).toEqual([
+      { c: '9223372036854775807', e: '-9223372036854775808', t: 'integer' },
+    ]);
+    expect(await read("SELECT CAST(count AS TEXT) AS c FROM rate_limits WHERE key = 'edge'")).toEqual([{ c: '9007199254740993' }]);
+    expect(await read("SELECT typeof(count) AS t, count AS c FROM rate_limits WHERE key = 'real'")).toEqual([{ t: 'real', c: 1.5 }]);
+    expect(await read("SELECT code, typeof(payload) AS t, hex(payload) AS h, CAST(big AS TEXT) AS b FROM drill_norowid ORDER BY code")).toEqual([
+      { code: 'a', t: 'blob', h: 'DEADBEEF', b: '9223372036854775806' }, { code: 'b', t: 'null', h: '', b: null },
+    ]);
+    expect(await read('SELECT count(*) AS n FROM drill_empty')).toEqual([{ n: 0 }]);
+    expect((await read("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'"))[0]).toEqual(
+      (await source.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").all()).results[0],
+    );
+
+    // The strongest check: dump the restored database again with the same code. Every table's SHA-256 must equal the first dump's.
+    const second = memoryBucket();
+    const again = { SOURCE: memoryBucket(), BACKUP: second, DB: target } as unknown as BackupEnv;
+    expect(await runBackup(again, new Date('2026-12-02T03:23:00Z'))).toMatchObject({ databaseError: null });
+    const first = JSON.parse(bucket.objects.get('d1/2026-12-01/complete.json')!.body);
+    const redo = JSON.parse(second.objects.get('d1/2026-12-02/complete.json')!.body);
+    expect(redo.rows).toEqual(first.rows);
+    expect(redo.sha256).toEqual(first.sha256);
+    expect(first.format).toBe(2);
+    expect(Date.parse(first.startedAt)).toBeLessThanOrEqual(Date.parse(first.completedAt));
+    rmSync(dir, { recursive: true, force: true });
+  }, 120_000);
+});
+
+describe('restore script refusals', () => {
+  const folder = (files: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'stanchion-refuse-'));
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), text);
+    }
+    return dir;
+  };
+  const good = (extra: Record<string, unknown> = {}) => JSON.stringify({ format: 2, day: '2026-12-01', tables: ['t'], parts: { t: 1 }, rows: { t: 1 }, sha256: { t: 'x' }, ...extra });
+
+  it('refuses a folder with no complete.json', () => {
+    expect(() => readDump(folder({ 'schema.sql': '' }))).toThrow(/no complete\.json/);
+  });
+  it('refuses a format it does not know, and an old dump with no format unless told', () => {
+    expect(() => readDump(folder({ 'complete.json': good({ format: 3 }), 'schema.sql': '' }))).toThrow(/format 3 is not known/);
+    expect(() => readDump(folder({ 'complete.json': JSON.stringify({ day: 'd', tables: [], parts: {} }), 'schema.sql': '' }))).toThrow(/no format number/);
+  });
+  it('refuses a missing part, a wrong row count and a wrong hash', () => {
+    expect(() => readDump(folder({ 'complete.json': good(), 'schema.sql': '' }))).toThrow(/missing part 1/);
+    expect(() => readDump(folder({ 'complete.json': good({ rows: { t: 2 } }), 'schema.sql': '', 'tables/t/part-00001.ndjson': '{"v":{"a":1}}\n' }))).toThrow(/recorded 2/);
+    expect(() => readDump(folder({ 'complete.json': good(), 'schema.sql': '', 'tables/t/part-00001.ndjson': '{"v":{"a":1}}\n' }))).toThrow(/SHA-256/);
+  });
+  it('only names a new database that cannot be mistaken for production', () => {
+    expect(SAFE_NAME.test('stanchion-drill-2026-12-01-scratch')).toBe(true);
+    expect(SAFE_NAME.test('stanchion-db')).toBe(false);
+  });
+  it('writes safe literals and rejects bad ones', () => {
+    expect(sqlLiteral("it's")).toBe("'it''s'");
+    expect(sqlLiteral('00ff', 'b')).toBe("x'00ff'");
+    expect(sqlLiteral('-9223372036854775808', 'i')).toBe('-9223372036854775808');
+    expect(() => sqlLiteral("00'; DROP TABLE users; --", 'b')).toThrow();
+    expect(() => sqlLiteral('1; DROP TABLE users', 'i')).toThrow();
+  });
+});

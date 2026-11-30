@@ -194,11 +194,15 @@ describe('database dump', () => {
     const { backup, env } = setup();
     await runBackup(env, DAY);
     const complete = JSON.parse(backup.objects.get('d1/2026-10-31/complete.json')!.body);
+    expect(complete).toMatchObject({ format: 2, day: '2026-10-31' });
+    expect(complete.rows.rate_limits).toBe(1203);
+    expect(complete.sha256.rate_limits).toMatch(/^[0-9a-f]{64}$/);
+    expect(Date.parse(complete.startedAt)).toBeLessThanOrEqual(Date.parse(complete.completedAt));
     expect(complete.tables).toContain('messages');
     expect(complete.tables).toContain('mailbox_reservations');
     const limits = backup.objects.get('d1/2026-10-31/tables/rate_limits/part-00001.ndjson')!.body.trim().split('\n');
     expect(limits).toHaveLength(1203);
-    expect(JSON.parse(limits[1202])).toMatchObject({ key: 'key-01202', count: 1 });
+    expect(JSON.parse(limits[1202]).v).toMatchObject({ key: 'key-01202', count: 1 });
     expect(JSON.parse(limits[0])).not.toHaveProperty('__stanchion_rowid');
     expect(backup.objects.get('d1/2026-10-31/tables/mailboxes/part-00001.ndjson')!.body).toContain('team@example.test');
     const schemaSql = backup.objects.get('d1/2026-10-31/schema.sql')!.body;
