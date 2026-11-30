@@ -644,12 +644,12 @@ describe('pre-reservation write amplification', () => {
         INBOUND_ACTOR_RATE_LIMITER: actorLimiter,
         INBOUND_GLOBAL_RATE_LIMITER: globalLimiter,
         INBOUND_ABUSE_ALERT_RATE_LIMITER: alertLimiter,
+        // A usage binding keeps the one-time "binding is missing" line out of this strict count.
+        USAGE: { writeDataPoint: vi.fn() },
       });
 
       expect(observed.setReject).not.toHaveBeenCalled();
-      // The one-time "usage binding is missing" line may land here, depending on test order.
-      const alerts = warn.mock.calls.filter((call) => call[0] !== 'stanchion usage: USAGE binding is missing, so no usage events are recorded');
-      expect(alerts).toEqual([['Inbound native rate-limit threshold observed']]);
+      expect(warn).toHaveBeenCalledExactlyOnceWith('Inbound native rate-limit threshold observed');
       expect(actorLimiter.limit).toHaveBeenCalledTimes(1);
       expect(actorLimiter.limit.mock.calls[0]?.[0]?.key).toMatch(/^actor:[a-f0-9]{64}$/);
       expect(actorLimiter.limit.mock.calls[0]?.[0]?.key).not.toContain('sender@example.test');
@@ -682,6 +682,7 @@ describe('pre-reservation write amplification', () => {
           STORAGE: { put: vi.fn(), delete: vi.fn() },
           INBOUND_ACTOR_RATE_LIMITER: { limit: vi.fn().mockResolvedValue({ success: false }) },
           INBOUND_ABUSE_ALERT_RATE_LIMITER: alertLimiter,
+          USAGE: { writeDataPoint: vi.fn() },
         });
         expect(observed.setReject).not.toHaveBeenCalled();
         expect(warn).not.toHaveBeenCalled();
