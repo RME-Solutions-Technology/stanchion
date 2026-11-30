@@ -203,7 +203,7 @@ async function sha256Hex(text: string): Promise<string> {
  * integer past 2^53 as a rounded float, so both are read out of SQLite as text instead: a BLOB as hex (kind "b") and a big
  * integer as its digits (kind "i"). `k` is left out when a row has neither. Everything else is plain JSON.
  */
-function selectList(columns: string[]): string {
+export function selectList(columns: string[]): string {
   const values = columns.map((column) => {
     const q = quoteIdentifier(column);
     return `CASE typeof(${q}) WHEN 'blob' THEN hex(${q}) WHEN 'integer' THEN CASE WHEN ${q} > ${MAX_SAFE} OR ${q} < -${MAX_SAFE} THEN CAST(${q} AS TEXT) ELSE ${q} END ELSE ${q} END AS ${q}`;
@@ -212,8 +212,12 @@ function selectList(columns: string[]): string {
     const q = quoteIdentifier(column);
     return `CASE typeof(${q}) WHEN 'blob' THEN 'b' WHEN 'integer' THEN CASE WHEN ${q} > ${MAX_SAFE} OR ${q} < -${MAX_SAFE} THEN 'i' ELSE '' END ELSE '' END`;
   });
-  return `${values.join(', ')}, json_array(${kinds.join(', ')}) AS "__stanchion_kinds"`;
+  // D1 limits a SQL function to 32 arguments (and the local engine does not enforce it), so the markers go out in groups of 16.
+  const groups: string[] = [];
+  for (let index = 0; index < kinds.length; index += KIND_GROUP) groups.push(`json_array(${kinds.slice(index, index + KIND_GROUP).join(', ')}) AS "__stanchion_kinds_${groups.length}"`);
+  return `${values.join(', ')}, ${groups.join(', ')}`;
 }
+const KIND_GROUP = 16;
 
 /** Write every table as NDJSON parts (paged by rowid, or by primary key for a WITHOUT ROWID table) plus the schema. Returns the table count. */
 async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promise<number> {
@@ -226,6 +230,7 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
   const parts: Record<string, number> = {};
   const rows: Record<string, number> = {};
   const sha256: Record<string, string> = {};
+  const partSha256: Record<string, string[]> = {};
   for (const { name: table, sql: tableSql } of tableRows) {
     const quoted = quoteIdentifier(table);
     const info = await env.DB.prepare(`SELECT name, pk FROM pragma_table_info(?) ORDER BY cid`).bind(table).all<{ name: string; pk: number }>();
@@ -239,29 +244,37 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
     let part = 0;
     let lines: string[] = [];
     let rowCount = 0;
-    const bodies: string[] = [];
+    // One hash per part, then one over the part hashes in order: memory stays at a single part, and a restore also catches a missing,
+    // extra or reordered part.
+    const partHashes: string[] = [];
     const flush = async () => {
       part += 1;
       const body = lines.length ? lines.join('\n') + '\n' : '';
-      bodies.push(body);
+      partHashes.push(await sha256Hex(body));
       await env.BACKUP.put(`${DATABASE}${day}/tables/${table}/part-${String(part).padStart(5, '0')}.ndjson`, body, {
         httpMetadata: { contentType: 'application/x-ndjson' },
       });
       lines = [];
     };
     for (;;) {
-      // rowid paging stays correct even if rows are deleted mid-dump. A WITHOUT ROWID table pages by offset over its primary key.
+      // rowid paging stays correct even if rows are deleted mid-dump. A WITHOUT ROWID table pages by offset over its primary key, so rows changing during its dump can be skipped or repeated (none of the app's tables is WITHOUT ROWID).
       const page = withoutRowid
         ? await env.DB.prepare(`SELECT ${list} FROM ${quoted} ORDER BY ${keyColumns.join(', ')} LIMIT ? OFFSET ?`).bind(ROWS_PER_QUERY, offset).all<Record<string, unknown>>()
         : await env.DB.prepare(`SELECT rowid AS "__stanchion_rowid", ${list} FROM ${quoted} WHERE rowid > ? ORDER BY rowid LIMIT ?`)
           .bind(lastRowid, ROWS_PER_QUERY).all<Record<string, unknown>>();
       offset += page.results.length;
       for (const row of page.results) {
-        const { __stanchion_rowid: rowid, __stanchion_kinds: kindsText, ...values } = row;
+        const { __stanchion_rowid: rowid, ...rest } = row;
         if (rowid !== undefined) lastRowid = Number(rowid);
-        const kinds = JSON.parse(String(kindsText)) as string[];
+        const values: Record<string, unknown> = {};
+        const kinds: string[] = [];
+        for (const [name, value] of Object.entries(rest)) {
+          if (name.startsWith('__stanchion_kinds_')) kinds[Number(name.slice('__stanchion_kinds_'.length))] = value as string;
+          else values[name] = value;
+        }
+        const kindList = kinds.flatMap((group) => JSON.parse(group) as string[]);
         const k: Record<string, string> = {};
-        columns.forEach((column, index) => { if (kinds[index]) k[column] = kinds[index]; });
+        columns.forEach((column, index) => { if (kindList[index]) k[column] = kindList[index]; });
         lines.push(JSON.stringify(Object.keys(k).length ? { v: values, k } : { v: values }));
         rowCount += 1;
         if (lines.length >= ROWS_PER_PART) await flush();
@@ -271,7 +284,8 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
     if (lines.length || part === 0) await flush();
     parts[table] = part;
     rows[table] = rowCount;
-    sha256[table] = await sha256Hex(bodies.join(''));
+    partSha256[table] = partHashes;
+    sha256[table] = await sha256Hex(partHashes.join('\n'));
   }
   // Restorable order: tables, indexes, views, then triggers last. Triggers must be created AFTER the rows are
   // loaded (a trigger can refuse rows that were valid when written), so a restore runs everything above the
@@ -281,12 +295,14 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
   const statements = ordered.map((row) => `${row.sql};`);
   const firstTrigger = ordered.findIndex((row) => row.type === 'trigger');
   if (firstTrigger >= 0) statements.splice(firstTrigger, 0, '-- stanchion: load the table rows now, the triggers below are created after the data');
-  await env.BACKUP.put(`${DATABASE}${day}/schema.sql`, statements.join('\n\n'), {
+  const schemaText = statements.join('\n\n');
+  await env.BACKUP.put(`${DATABASE}${day}/schema.sql`, schemaText, {
     httpMetadata: { contentType: 'application/sql' },
   });
+  const schemaSha256 = await sha256Hex(schemaText);
   // Written last: its presence means the day's dump is complete.
   await env.BACKUP.put(`${DATABASE}${day}/complete.json`, JSON.stringify({
-    format: DUMP_FORMAT, day, startedAt: startedAt.toISOString(), completedAt: new Date(startedAt.getTime() + (Date.now() - began)).toISOString(), tables, parts, rows, sha256,
+    format: DUMP_FORMAT, day, startedAt: startedAt.toISOString(), completedAt: new Date(startedAt.getTime() + (Date.now() - began)).toISOString(), tables, parts, rows, sha256, partSha256, schemaSha256,
   }), {
     httpMetadata: { contentType: 'application/json' },
   });
