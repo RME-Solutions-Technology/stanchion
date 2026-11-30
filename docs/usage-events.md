@@ -30,3 +30,7 @@ ORDER BY messages DESC
 ```
 
 Untested until the first data point lands in your account.
+
+## Log lines
+- `stanchion usage: USAGE binding is missing, so no usage events are recorded`: once each time a Worker starts without the binding (not once per request). If you meant to turn counting on, the binding is not in effect.
+- `stanchion usage: a usage write failed (<ErrorType>)`: at most once a minute, with the error type only, never its text. A failed write never affects the request or the delivery.
