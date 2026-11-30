@@ -204,7 +204,8 @@ describe('database dump', () => {
     const schemaSql = backup.objects.get('d1/2026-10-31/schema.sql')!.body;
     expect(schemaSql).toContain('CREATE TRIGGER');
     // Restorable order: every table, then indexes, then views, then the marker, then only triggers.
-    const kinds = schemaSql.split(/\n\n/).map((part) => (part.startsWith('-- stanchion: load the table rows now') ? 'marker'
+    // Split only where a new statement starts: a trigger body may hold blank lines of its own.
+    const kinds = schemaSql.split(/\n\n(?=CREATE |-- stanchion)/).map((part) => (part.startsWith('-- stanchion: load the table rows now') ? 'marker'
       : /^CREATE (UNIQUE )?INDEX/i.test(part) ? 'index' : /^CREATE TABLE/i.test(part) ? 'table'
       : /^CREATE VIEW/i.test(part) ? 'view' : /^CREATE TRIGGER/i.test(part) ? 'trigger' : 'other'));
     expect(kinds).not.toContain('other');

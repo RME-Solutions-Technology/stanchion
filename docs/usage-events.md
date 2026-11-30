@@ -16,7 +16,7 @@ Reject codes: `invalid_address`, `size_limit`, `unknown_recipient`, `metadata_li
 Addresses, subjects, message or attachment content, file names, user or session ids, IP addresses, domain or organisation names, free text, query strings and headers. There is no organisation or user pseudonym either.
 
 ## Turn it on
-Uncomment the `analytics_engine_datasets` block in `apps/web/wrangler.toml` and `apps/email-worker/wrangler.toml` (both may use the same dataset name), then deploy. With no binding the code does nothing.
+Uncomment the `analytics_engine_datasets` block in `apps/web/wrangler.toml` and `apps/email-worker/wrangler.toml` (both may use the same dataset name), then deploy. With no binding nothing is recorded, and one log line says so (see "Log lines").
 
 ## Example query
 Inbound mail by outcome over the last day (Analytics Engine SQL API):
@@ -32,5 +32,5 @@ ORDER BY messages DESC
 Untested until the first data point lands in your account.
 
 ## Log lines
-- `stanchion usage: USAGE binding is missing, so no usage events are recorded`: once each time a Worker starts without the binding (not once per request). If you meant to turn counting on, the binding is not in effect.
+- `stanchion usage: USAGE binding is missing, so no usage events are recorded`: once each time a Worker instance starts without the binding (not once per request). If you meant to turn counting on, the binding is not in effect.
 - `stanchion usage: a usage write failed (<ErrorType>)`: at most once a minute, with the error type only, never its text. A failed write never affects the request or the delivery.
