@@ -206,11 +206,12 @@ async function sha256Hex(text: string): Promise<string> {
 export function selectList(columns: string[]): string {
   const values = columns.map((column) => {
     const q = quoteIdentifier(column);
-    return `CASE typeof(${q}) WHEN 'blob' THEN hex(${q}) WHEN 'integer' THEN CASE WHEN ${q} > ${MAX_SAFE} OR ${q} < -${MAX_SAFE} THEN CAST(${q} AS TEXT) ELSE ${q} END ELSE ${q} END AS ${q}`;
+    // A REAL with no fraction (2.0) or beyond range (Inf) would come back from D1 as the number 2 or null, so it goes out as text (kind "r").
+    return `CASE typeof(${q}) WHEN 'blob' THEN hex(${q}) WHEN 'integer' THEN CASE WHEN ${q} > ${MAX_SAFE} OR ${q} < -${MAX_SAFE} THEN CAST(${q} AS TEXT) ELSE ${q} END WHEN 'real' THEN CASE WHEN ${q} = round(${q}) THEN CAST(${q} AS TEXT) ELSE ${q} END ELSE ${q} END AS ${q}`;
   });
   const kinds = columns.map((column) => {
     const q = quoteIdentifier(column);
-    return `CASE typeof(${q}) WHEN 'blob' THEN 'b' WHEN 'integer' THEN CASE WHEN ${q} > ${MAX_SAFE} OR ${q} < -${MAX_SAFE} THEN 'i' ELSE '' END ELSE '' END`;
+    return `CASE typeof(${q}) WHEN 'blob' THEN 'b' WHEN 'integer' THEN CASE WHEN ${q} > ${MAX_SAFE} OR ${q} < -${MAX_SAFE} THEN 'i' ELSE '' END WHEN 'real' THEN CASE WHEN ${q} = round(${q}) THEN 'r' ELSE '' END ELSE '' END`;
   });
   // D1 limits a SQL function to 32 arguments (and the local engine does not enforce it), so the markers go out in groups of 16.
   const groups: string[] = [];
@@ -231,13 +232,17 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
   const rows: Record<string, number> = {};
   const sha256: Record<string, string> = {};
   const partSha256: Record<string, string[]> = {};
+  // Every table's columns in ONE query (one D1 call, not one per table). Generated columns are not listed, which is right: they can't be inserted.
+  const columnInfo = await env.DB.prepare(
+    "SELECT m.name AS tbl, p.name AS name, p.pk AS pk FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE '_cf_%' ORDER BY m.name, p.cid",
+  ).all<{ tbl: string; name: string; pk: number }>();
   for (const { name: table, sql: tableSql } of tableRows) {
     const quoted = quoteIdentifier(table);
-    const info = await env.DB.prepare(`SELECT name, pk FROM pragma_table_info(?) ORDER BY cid`).bind(table).all<{ name: string; pk: number }>();
+    const info = { results: columnInfo.results.filter((column) => column.tbl === table) };
     const columns = info.results.map((column) => column.name);
     const keyColumns = info.results.filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk).map((column) => quoteIdentifier(column.name));
-    const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(tableSql);
-    if (withoutRowid && !keyColumns.length) throw new Error('WITHOUT ROWID table has no primary key');
+    // The clause ends the statement, so a comment or default text that mentions it cannot match; and such a table always has a primary key.
+    const withoutRowid = keyColumns.length > 0 && /\bWITHOUT\s+ROWID(\s*,\s*STRICT)?\s*;?\s*$/i.test(tableSql);
     const list = selectList(columns);
     let lastRowid = -9007199254740991;
     let offset = 0;
@@ -259,7 +264,7 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
     for (;;) {
       // rowid paging stays correct even if rows are deleted mid-dump. A WITHOUT ROWID table pages by offset over its primary key, so rows changing during its dump can be skipped or repeated (none of the app's tables is WITHOUT ROWID).
       const page = withoutRowid
-        ? await env.DB.prepare(`SELECT ${list} FROM ${quoted} ORDER BY ${keyColumns.join(', ')} LIMIT ? OFFSET ?`).bind(ROWS_PER_QUERY, offset).all<Record<string, unknown>>()
+        ? await env.DB.prepare(`SELECT ${list} FROM ${quoted} ORDER BY ${keyColumns.map((column) => `${quoted}.${column}`).join(', ')} LIMIT ? OFFSET ?`).bind(ROWS_PER_QUERY, offset).all<Record<string, unknown>>()
         : await env.DB.prepare(`SELECT rowid AS "__stanchion_rowid", ${list} FROM ${quoted} WHERE rowid > ? ORDER BY rowid LIMIT ?`)
           .bind(lastRowid, ROWS_PER_QUERY).all<Record<string, unknown>>();
       offset += page.results.length;

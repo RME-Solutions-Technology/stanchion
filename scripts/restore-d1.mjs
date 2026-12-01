@@ -21,7 +21,8 @@ import { pathToFileURL } from 'node:url';
 
 export const KNOWN_FORMATS = [2];
 export const SAFE_NAME = /^(stanchion|cmail)-(scratch|recovery|restore|drill)-[A-Za-z0-9._-]+$/;
-const MARKER = '-- stanchion: load the table rows now';
+const MAX_STATEMENT_BYTES = 99_000;
+const MARKER ='-- stanchion: load the table rows now';
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -34,6 +35,11 @@ export function sqlLiteral(value, kind) {
   if (kind === 'i') {
     if (typeof value !== 'string' || !/^-?\d+$/.test(value)) throw new Error('bad big integer value in dump');
     return value;
+  }
+  if (kind === 'r') {
+    // A REAL kept as text so it stays a REAL: "2.0", "1.0e+20", "Inf", "-Inf".
+    if (typeof value !== 'string' || !/^-?(\d+(\.\d+)?(e[+-]?\d+)?|Inf)$/i.test(value)) throw new Error('bad REAL value in dump');
+    return /inf$/i.test(value) ? `${value.startsWith('-') ? '-' : ''}9e999` : (/[.e]/i.test(value) ? value : `${value}.0`);
   }
   if (value === null || value === undefined) return 'NULL';
   if (typeof value === 'number') {
@@ -104,7 +110,10 @@ export function buildStatements(dump) {
       const columns = Object.keys(row.v);
       if (!columns.length) continue;
       const kinds = row.k ?? {};
-      inserts.push(`INSERT INTO ${quote(table)} (${columns.map(quote).join(', ')}) VALUES (${columns.map((column) => sqlLiteral(row.v[column], kinds[column])).join(', ')})`);
+      const statement = `INSERT INTO ${quote(table)} (${columns.map(quote).join(', ')}) VALUES (${columns.map((column) => sqlLiteral(row.v[column], kinds[column])).join(', ')})`;
+      // D1 refuses a statement over 100 KB. Say so now, naming the table, rather than failing half way through a load.
+      if (Buffer.byteLength(statement) > MAX_STATEMENT_BYTES) throw new Error(`refusing: a row of table ${table} is too large to load as one D1 statement (${Buffer.byteLength(statement)} bytes, limit about 100000); restore that table by another route`);
+      inserts.push(statement);
     }
   }
   return { before, inserts, after };
