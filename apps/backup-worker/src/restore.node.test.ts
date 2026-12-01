@@ -93,6 +93,9 @@ describe('restore round trip on a real D1', () => {
     for (const sql of appSchema()) await source.prepare(sql).run();
     await source.prepare('CREATE TABLE drill_norowid (code TEXT PRIMARY KEY, payload BLOB, big INTEGER) WITHOUT ROWID').run();
     await source.prepare('CREATE TABLE drill_empty (id INTEGER PRIMARY KEY, note TEXT)').run();
+    // A column with no type keeps whatever it is given, so a REAL 2.0 must come back a REAL, not the integer 2 (D1 shows both as 2).
+    await source.prepare('CREATE TABLE drill_any (id INTEGER PRIMARY KEY, v)').run();
+    await source.prepare("INSERT INTO drill_any (id, v) VALUES (1, 2.0), (2, 9e999), (3, -9e999), (4, 1e20), (5, 0.1), (6, 2), (7, -0.0)").run();
     const nasty = 'line one\nline "two" with \'quotes\', a ; semicolon, -- a comment, and \\ backslash é中😀';
     await source.prepare("INSERT INTO mailboxes (id, address, type, display_name) VALUES ('mb-1', 'team@example.test', 'shared', ?)").bind(nasty).run();
     await source.prepare("INSERT INTO mailboxes (id, address, type, display_name) VALUES ('mb-2', 'other@example.test', 'shared', '')").run();
@@ -132,6 +135,10 @@ describe('restore round trip on a real D1', () => {
       { code: 'a', t: 'blob', h: 'DEADBEEF', b: '9223372036854775806' }, { code: 'b', t: 'null', h: '', b: null },
     ]);
     expect(await read('SELECT count(*) AS n FROM drill_empty')).toEqual([{ n: 0 }]);
+    expect(await read('SELECT id, typeof(v) AS t, CAST(v AS TEXT) AS c FROM drill_any ORDER BY id')).toEqual(
+      (await source.prepare('SELECT id, typeof(v) AS t, CAST(v AS TEXT) AS c FROM drill_any ORDER BY id').all()).results,
+    );
+    expect((await read('SELECT typeof(v) AS t FROM drill_any ORDER BY id')).map((row) => row.t)).toEqual(['real', 'real', 'real', 'real', 'real', 'integer', 'real']);
     expect((await read("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'"))[0]).toEqual(
       (await source.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").all()).results[0],
     );
@@ -200,6 +207,10 @@ CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END;` })))).toThrow(/schema\.
   it('refuses a table name that could leave the folder', () => {
     expect(() => readDump(folder(files({}, good({ tables: ['../x'] }))))).toThrow(/odd table name|differ/);
   });
+  it('refuses a row too large for one D1 statement, naming the table, before anything is sent', () => {
+    const dump = { complete: { day: 'd', tables: ['big'], parts: { big: 1 } }, legacy: false, schemaSql: '', tables: { big: [{ v: { a: 'x'.repeat(100_000) } }] } };
+    expect(() => buildStatements(dump)).toThrow(/row of table big is too large/);
+  });
   it('only names a new database that cannot be mistaken for production', () => {
     expect(SAFE_NAME.test('stanchion-drill-2026-12-01-scratch')).toBe(true);
     expect(SAFE_NAME.test('cmail-restore-test')).toBe(true);
@@ -212,5 +223,9 @@ CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END;` })))).toThrow(/schema\.
     expect(() => sqlLiteral("00'; DROP TABLE users; --", 'b')).toThrow();
     expect(() => sqlLiteral('1; DROP TABLE users', 'i')).toThrow();
     expect(() => sqlLiteral('a\0b')).toThrow(/NUL/);
+    expect(sqlLiteral('2.0', 'r')).toBe('2.0');
+    expect(sqlLiteral('-Inf', 'r')).toBe('-9e999');
+    expect(sqlLiteral('1.0e+20', 'r')).toBe('1.0e+20');
+    expect(() => sqlLiteral('1; DROP TABLE x', 'r')).toThrow();
   });
 });
