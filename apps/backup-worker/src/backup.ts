@@ -336,6 +336,9 @@ export async function runBackup(env: BackupEnv, now = new Date()): Promise<Backu
   // Derived data the app rebuilds itself (the link blocklist) is not mail: skip it.
   for (const key of [...source.keys()]) if (SKIP_SOURCE_PREFIXES.some((prefix) => key.startsWith(prefix))) source.delete(key);
   const backedUp = await listAll(env.BACKUP, OBJECTS);
+  // Old copies of skipped data (made before the skip existed) stay in the backup but are
+  // not judged as missing, or they would trip the deletion brake forever.
+  for (const key of [...backedUp.keys()]) if (SKIP_SOURCE_PREFIXES.some((prefix) => key.slice(OBJECTS.length).startsWith(prefix))) backedUp.delete(key);
 
   // Guard against a wrong or empty SOURCE binding wiping the backup, whether
   // all at once or by slow drift: judge the TOTAL of backed-up objects now
