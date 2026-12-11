@@ -107,6 +107,13 @@ describe('mail object backup', () => {
     expect([...backup.objects.keys()].some((key) => key.includes('link-blocklist'))).toBe(false);
   });
 
+  it('does not pause for old backed-up copies of skipped data', async () => {
+    const { backup, env } = setup();
+    await runBackup(env, DAY);
+    for (let i = 0; i < 40; i += 1) backup.objects.set(`objects/link-blocklist/v1/shards/${i}.txt`, { body: 'x', etag: `e${i}` });
+    expect(await runBackup(env, later(1))).toMatchObject({ paused: null, markedMissing: 0 });
+  });
+
   it('copies only what is new on the next run', async () => {
     const { source, env } = setup();
     await runBackup(env, DAY);
