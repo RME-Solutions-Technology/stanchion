@@ -8,6 +8,10 @@ import { test, expect, open } from './fixtures';
 // they're stable from run to run. Timings on a shared CI runner are not, so
 // those budgets are loose and only catch large regressions.
 // Raise a budget only with a reason in the pull request.
+// PERF_TIME_SCALE multiplies the timing budget only (default 1, as on CI). The local WSL
+// gate sets it because that machine measures 2-4 s where a CI runner measures 0.3 s; the byte
+// and layout-shift budgets are never scaled.
+const TIME_SCALE = Math.max(1, Number(process.env.PERF_TIME_SCALE) || 1);
 
 type Metrics = { htmlKb: number; jsKb: number; cssKb: number; requests: number; lcpMs: number; cls: number };
 type Budget = { jsKb: number; cssKb: number; lcpMs: number; cls: number };
@@ -84,7 +88,7 @@ test.describe('performance budgets (phone, 4x CPU)', () => {
         if (!budget) return;
         expect.soft(metrics.jsKb, 'JavaScript (KB, decoded)').toBeLessThanOrEqual(budget.jsKb);
         expect.soft(metrics.cssKb, 'CSS (KB, decoded)').toBeLessThanOrEqual(budget.cssKb);
-        expect.soft(metrics.lcpMs, 'Largest Contentful Paint (ms)').toBeLessThanOrEqual(budget.lcpMs);
+        expect.soft(metrics.lcpMs, 'Largest Contentful Paint (ms)').toBeLessThanOrEqual(budget.lcpMs * TIME_SCALE);
         expect.soft(metrics.cls, 'Cumulative Layout Shift').toBeLessThanOrEqual(budget.cls);
       });
     });

@@ -40,7 +40,7 @@ if [ "$ONLY" = all ] || [ "$ONLY" = e2e ]; then
     set -e; pnpm install --frozen-lockfile >/dev/null
     pnpm exec playwright install --with-deps chromium >/dev/null
     pnpm exec playwright test e2e/mobile/a11y.spec.ts e2e/mobile/smoke.spec.ts --project=pixel-7 --project=desktop-chrome
-    E2E_SKIP_BUILD=1 pnpm exec playwright test e2e/mobile/perf.spec.ts --project=pixel-7 --workers=1
+    PERF_TIME_SCALE=4 E2E_SKIP_BUILD=1 pnpm exec playwright test e2e/mobile/perf.spec.ts --project=pixel-7 --workers=1
     E2E_SKIP_BUILD=1 pnpm exec playwright test e2e/mobile/focused-inbox.spec.ts --project=focused-inbox --no-deps --workers=1
   ' || { echo "FAIL e2e"; fail=1; }
 fi
