@@ -66,6 +66,9 @@ const IDENTITY = 'state/backup-identity.json';
 const BACKUP_PREFIXES = [OBJECTS, VERSIONS, MANIFESTS, DATABASE, 'state/'];
 const SAMPLE_KEYS = 1000;
 const SKIP_SOURCE_PREFIXES = ['link-blocklist/'];
+// A skip prefix that is empty or lacks a trailing slash could hide real mail from the missing-check.
+if (SKIP_SOURCE_PREFIXES.some((prefix) => !prefix || !prefix.endsWith('/'))) throw new Error('SKIP_SOURCE_PREFIXES entries must be non-empty and end in /');
+const isSkippedKey = (key: string) => SKIP_SOURCE_PREFIXES.some((prefix) => key.startsWith(prefix));
 // Backups this small can't tell "everything vanished" from one genuine deletion.
 const MIN_OBJECTS_FOR_TOTAL_LOSS_CHECK = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -102,6 +105,7 @@ async function listAll(bucket: R2Bucket, prefix = ''): Promise<Map<string, R2Obj
   do {
     const page = await bucket.list({ prefix, cursor, limit: 1000, include: ['customMetadata'] });
     for (const object of page.objects) objects.set(object.key, object);
+    if (page.truncated && !page.cursor) throw new Error('R2 list was truncated without a cursor; refusing to treat a partial listing as complete');
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   return objects;
@@ -334,7 +338,7 @@ export async function runBackup(env: BackupEnv, now = new Date()): Promise<Backu
   await assertSeparateBuckets(env);
   const source = await listAll(env.SOURCE);
   // Derived data the app rebuilds itself (the link blocklist) is not mail: skip it.
-  for (const key of [...source.keys()]) if (SKIP_SOURCE_PREFIXES.some((prefix) => key.startsWith(prefix))) source.delete(key);
+  for (const key of [...source.keys()]) if (isSkippedKey(key)) source.delete(key);
   const backedUp = await listAll(env.BACKUP, OBJECTS);
   // Old copies of skipped data (made before the skip existed) stay in the backup but are
   // not judged as missing, or they would trip the deletion brake forever.
@@ -389,7 +393,8 @@ export async function runBackup(env: BackupEnv, now = new Date()): Promise<Backu
     // Keep an earlier pending code while all its keys are still unexplained, so
     // the code an operator is copying isn't replaced by an hourly run.
     const remainingSet = new Set(remaining);
-    const keepPending = Boolean(pending.token && pending.keys?.length && pending.keys.every((key) => remainingSet.has(key)));
+    const pendingReal = (pending.keys ?? []).filter((key) => !isSkippedKey(key));
+    const keepPending = Boolean(pending.token && pendingReal.length && pendingReal.every((key) => remainingSet.has(key)));
     const token = keepPending ? pending.token! : acknowledgementToken(remaining);
     if (!keepPending) await env.BACKUP.put(PENDING_STATE, JSON.stringify({ token, keys: remaining }), { httpMetadata: { contentType: 'application/json' } });
     const stale = offered && !usedOffer ? ' (the BACKUP_ACKNOWLEDGE_DELETIONS value set now does not match)' : '';

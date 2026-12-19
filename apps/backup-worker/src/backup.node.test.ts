@@ -114,6 +114,24 @@ describe('mail object backup', () => {
     expect(await runBackup(env, later(1))).toMatchObject({ paused: null, markedMissing: 0 });
   });
 
+  it('still pauses for real missing mail when old skipped copies are present', async () => {
+    const keys = Array.from({ length: 100 }, (_, index) => `messages/${index}/body`);
+    const { source, backup, env } = setup(keys);
+    await runBackup(env, DAY);
+    for (let i = 0; i < 40; i += 1) backup.objects.set(`objects/link-blocklist/v1/shards/${i}.txt`, { body: 'x', etag: `e${i}` });
+    backup.objects.set('objects/link-blocklist-old/x', { body: 'x', etag: 'near' });
+    for (const key of keys.slice(0, 40)) source.objects.delete(key);
+    expect((await runBackup(env, later(1))).paused).toContain('backed-up objects are missing from SOURCE');
+    expect(backup.objects.has('objects/link-blocklist/v1/shards/0.txt')).toBe(true);
+  });
+
+  it('refuses a truncated R2 listing that has no cursor', async () => {
+    const { backup, env } = setup();
+    const list = backup.list.bind(backup);
+    backup.list = async (options?: R2ListOptions) => ({ ...(await list(options)), truncated: true, cursor: undefined }) as never;
+    await expect(runBackup(env, DAY)).rejects.toThrow('truncated without a cursor');
+  });
+
   it('copies only what is new on the next run', async () => {
     const { source, env } = setup();
     await runBackup(env, DAY);
