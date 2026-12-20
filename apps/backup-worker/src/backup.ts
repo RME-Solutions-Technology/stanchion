@@ -342,7 +342,7 @@ export async function runBackup(env: BackupEnv, now = new Date()): Promise<Backu
   const backedUp = await listAll(env.BACKUP, OBJECTS);
   // Old copies of skipped data (made before the skip existed) stay in the backup but are
   // not judged as missing, or they would trip the deletion brake forever.
-  for (const key of [...backedUp.keys()]) if (SKIP_SOURCE_PREFIXES.some((prefix) => key.slice(OBJECTS.length).startsWith(prefix))) backedUp.delete(key);
+  for (const key of [...backedUp.keys()]) if (isSkippedKey(key.slice(OBJECTS.length))) backedUp.delete(key);
 
   // Guard against a wrong or empty SOURCE binding wiping the backup, whether
   // all at once or by slow drift: judge the TOTAL of backed-up objects now

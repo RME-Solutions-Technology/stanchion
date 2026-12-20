@@ -125,6 +125,15 @@ describe('mail object backup', () => {
     expect(backup.objects.has('objects/link-blocklist/v1/shards/0.txt')).toBe(true);
   });
 
+  it('does not pause when old skipped copies would push the count over the limit', async () => {
+    const keys = Array.from({ length: 100 }, (_, index) => `messages/${index}/body`);
+    const { source, backup, env } = setup(keys);
+    await runBackup(env, DAY);
+    for (let i = 0; i < 60; i += 1) backup.objects.set(`objects/link-blocklist/v1/shards/${i}.txt`, { body: 'x', etag: `e${i}` });
+    for (const key of keys.slice(0, 20)) source.objects.delete(key);
+    expect((await runBackup(env, later(1))).paused).toBeUndefined();
+  });
+
   it('refuses a truncated R2 listing that has no cursor', async () => {
     const { backup, env } = setup();
     const list = backup.list.bind(backup);
