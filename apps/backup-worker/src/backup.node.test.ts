@@ -131,7 +131,7 @@ describe('mail object backup', () => {
     await runBackup(env, DAY);
     for (let i = 0; i < 60; i += 1) backup.objects.set(`objects/link-blocklist/v1/shards/${i}.txt`, { body: 'x', etag: `e${i}` });
     for (const key of keys.slice(0, 20)) source.objects.delete(key);
-    expect((await runBackup(env, later(1))).paused).toBeUndefined();
+    expect((await runBackup(env, later(1))).paused).toBeNull();
   });
 
   it('refuses a truncated R2 listing that has no cursor', async () => {
