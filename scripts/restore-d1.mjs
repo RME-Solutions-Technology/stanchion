@@ -66,7 +66,7 @@ export function readDump(dir, { legacyOk = false } = {}) {
   if (!existsSync(completePath)) throw new Error('refusing: no complete.json in this folder (an unfinished dump is not restorable)');
   const complete = JSON.parse(readFileSync(completePath, 'utf8'));
   const legacy = complete.format === undefined;
-  if (legacy && !legacyOk) throw new Error('refusing: this dump has no format number (written before format 2); nothing in it can be verified, and integers beyond 2^53 in it are already rounded. Pass --legacy-ok only to load it knowingly with no checks at all');
+  if (legacy && !legacyOk) throw new Error('refusing: this dump has no format number (written before format 2); nothing in it can be verified, and integers beyond 2^53 in it are already rounded. Pass --legacy-ok only to load it knowingly, with no hash or row-count checks');
   if (!legacy && !KNOWN_FORMATS.includes(complete.format)) throw new Error(`refusing: dump format ${complete.format} is not known to this script (knows ${KNOWN_FORMATS.join(', ')})`);
   if (!existsSync(join(dir, 'schema.sql'))) throw new Error('refusing: no schema.sql in this folder');
   const schemaSql = readFileSync(join(dir, 'schema.sql'), 'utf8');

@@ -233,7 +233,7 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
   const tableRows = schema.results.filter((row) => row.type === 'table');
   const tables = tableRows.map((row) => row.name);
   // An empty database is a wrong binding, not a dump: marking it complete would let the last real dump expire.
-  if (!tables.length) throw new Error('the database has no tables');
+  if (!tables.length) throw Object.assign(new Error('the database has no tables'), { name: 'DatabaseHasNoTables' });
   const parts: Record<string, number> = {};
   const rows: Record<string, number> = {};
   const sha256: Record<string, string> = {};
@@ -322,7 +322,7 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
 
 /**
  * Remove dated manifests, versions and dumps older than the retention window. The newest COMPLETE dump is always kept, however
- * old: if dumps start failing, retention must not delete the last one that can be restored. It goes once a newer one completes.
+ * old: if dumps start failing, retention must not delete the last complete one. It goes once a newer one completes.
  */
 async function pruneDated(env: BackupEnv, now: Date, retentionDays: number, prefixes = [MANIFESTS, VERSIONS, DATABASE]): Promise<number> {
   const cutoff = dayOf(new Date(now.getTime() - retentionDays * DAY_MS));

@@ -283,7 +283,7 @@ describe('database dump', () => {
     const { backup, env } = setup();
     const empty = new DatabaseSync(':memory:');
     const DB = { prepare: (sql: string) => ({ all: async () => ({ results: empty.prepare(sql).all() }) }) } as unknown as D1Database;
-    expect(await runBackup({ ...env, DB } as BackupEnv, DAY)).toMatchObject({ databaseTables: null, databaseError: 'Error' });
+    expect(await runBackup({ ...env, DB } as BackupEnv, DAY)).toMatchObject({ databaseTables: null, databaseError: 'DatabaseHasNoTables' });
     expect(backup.objects.has('d1/2026-10-31/complete.json')).toBe(false);
   });
 
