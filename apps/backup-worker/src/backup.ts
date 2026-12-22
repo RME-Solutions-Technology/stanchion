@@ -318,12 +318,20 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
   return tables.length;
 }
 
-/** Remove dated manifests, versions and dumps older than the retention window. */
+/**
+ * Remove dated manifests, versions and dumps older than the retention window. The newest COMPLETE dump is always kept, however
+ * old: if dumps start failing, retention must not delete the last one that can be restored. It goes once a newer one completes.
+ */
 async function pruneDated(env: BackupEnv, now: Date, retentionDays: number, prefixes = [MANIFESTS, VERSIONS, DATABASE]): Promise<number> {
   const cutoff = dayOf(new Date(now.getTime() - retentionDays * DAY_MS));
   let removed = 0;
   for (const prefix of prefixes) {
-    const keys = [...(await listAll(env.BACKUP, prefix)).keys()].filter((key) => key.slice(prefix.length, prefix.length + 10) < cutoff);
+    const all = [...(await listAll(env.BACKUP, prefix)).keys()];
+    const dayIn = (key: string) => key.slice(prefix.length, prefix.length + 10);
+    const keepDay = prefix === DATABASE
+      ? all.filter((key) => key === `${prefix}${dayIn(key)}/complete.json`).map(dayIn).sort().pop()
+      : undefined;
+    const keys = all.filter((key) => dayIn(key) < cutoff && dayIn(key) !== keepDay);
     await deleteKeys(env.BACKUP, keys);
     removed += keys.length;
   }

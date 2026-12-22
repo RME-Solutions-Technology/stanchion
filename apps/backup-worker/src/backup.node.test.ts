@@ -272,8 +272,32 @@ describe('database dump', () => {
     await runBackup(env, DAY);
     await runBackup(env, later(31));
     expect(backup.objects.has('manifests/2026-10-31.json')).toBe(false);
-    expect([...backup.objects.keys()].some((key) => key.startsWith('d1/2026-10-31/'))).toBe(false);
     expect(backup.objects.has('manifests/2026-12-01.json')).toBe(true);
+    // Pruning runs before the day's dump, so the old dump goes on the next run, once a newer one is complete.
+    expect(backup.objects.has('d1/2026-12-01/complete.json')).toBe(true);
+    await runBackup(env, new Date(later(31).getTime() + 3_600_000));
+    expect([...backup.objects.keys()].some((key) => key.startsWith('d1/2026-10-31/'))).toBe(false);
+  });
+
+  it('never prunes the newest complete dump while dumps keep failing, paused or not, and ignores an unfinished newer one', async () => {
+    const { source, backup, env } = setup();
+    await runBackup(env, DAY);
+    await runBackup(env, later(1));
+    const kept = () => [...backup.objects.keys()].filter((key) => key.startsWith('d1/2026-11-01/')).length;
+    const parts = kept();
+    expect(parts).toBeGreaterThan(20);
+    backup.objects.set('d1/2026-11-02/schema.sql', { body: 'unfinished', etag: 'u' });
+    const broken = { ...env, DB: { prepare: () => { throw new Error('D1_ERROR: overloaded'); } } as unknown as D1Database } as BackupEnv;
+    await runBackup(broken, later(60));
+    expect(kept()).toBe(parts);
+    expect([...backup.objects.keys()].some((key) => key.startsWith('d1/2026-10-31/') || key.startsWith('d1/2026-11-02/'))).toBe(false);
+    source.objects.clear();
+    expect((await runBackup(broken, later(90))).paused).toBeTruthy();
+    expect(kept()).toBe(parts);
+    // Dumps work again: the old one goes on the run after the new one completes.
+    await runBackup(env, later(91));
+    await runBackup(env, new Date(later(91).getTime() + 3_600_000));
+    expect(kept()).toBe(0);
   });
 });
 

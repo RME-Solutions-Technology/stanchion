@@ -157,6 +157,35 @@ describe('restore round trip on a real D1', () => {
   }, 120_000);
 });
 
+describe('dumps made before format 2', () => {
+  it('orders the old schema (indexes first, no marker) so it loads: tables, indexes, rows, then triggers', () => {
+    // The first Worker wrote the schema ORDER BY type, name. Build exactly that from the app's real schema.
+    const source = new DatabaseSync(':memory:');
+    for (const sql of appSchema()) source.exec(sql);
+    const old = source.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name").all() as { type: string; name: string; sql: string }[];
+    expect(old[0].type).toBe('index');
+    const tables = old.filter((row) => row.type === 'table').map((row) => row.name);
+    const dir = mkdtempSync(join(work, 'legacy-'));
+    writeFileSync(join(dir, 'schema.sql'), old.map((row) => `${row.sql};`).join('\n\n'));
+    writeFileSync(join(dir, 'complete.json'), JSON.stringify({ day: '2026-10-31', tables, parts: Object.fromEntries(tables.map((table) => [table, 1])) }));
+    for (const table of tables) {
+      mkdirSync(join(dir, 'tables', table), { recursive: true });
+      writeFileSync(join(dir, 'tables', table, 'part-00001.ndjson'), table === 'rate_limits' ? '{"key":"a","count":1,"expires_at":0}\n' : '');
+    }
+    const { before, inserts, after } = buildStatements(readDump(dir, { legacyOk: true }));
+    expect(inserts).toHaveLength(1);
+    expect(after).toHaveLength(old.filter((row) => row.type === 'trigger').length);
+    expect(before.some((sql) => /^CREATE TRIGGER/i.test(sql))).toBe(false);
+    const target = new DatabaseSync(':memory:');
+    for (const sql of [...before, ...inserts, ...after]) target.exec(sql);
+    expect(target.prepare('SELECT count(*) AS n FROM sqlite_master WHERE sql IS NOT NULL').get()).toEqual(source.prepare('SELECT count(*) AS n FROM sqlite_master WHERE sql IS NOT NULL').get());
+    expect(target.prepare('SELECT key FROM rate_limits').all()).toEqual([{ key: 'a' }]);
+  });
+  it('refuses an old schema it cannot put in order', () => {
+    expect(() => buildStatements({ complete: { day: 'd', tables: [], parts: {} }, legacy: true, schemaSql: 'ALTER TABLE t ADD x;', tables: {} })).toThrow(/cannot put in order/);
+  });
+});
+
 describe('dump SELECT list', () => {
   it('never calls a SQL function with more than 16 arguments, however wide the table (D1 allows 32)', () => {
     const list = selectList(Array.from({ length: 100 }, (_, index) => `c${index}`));
