@@ -178,8 +178,23 @@ describe('dumps made before format 2', () => {
     expect(before.some((sql) => /^CREATE TRIGGER/i.test(sql))).toBe(false);
     const target = new DatabaseSync(':memory:');
     for (const sql of [...before, ...inserts, ...after]) target.exec(sql);
-    expect(target.prepare('SELECT count(*) AS n FROM sqlite_master WHERE sql IS NOT NULL').get()).toEqual(source.prepare('SELECT count(*) AS n FROM sqlite_master WHERE sql IS NOT NULL').get());
+    const objects = 'SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name';
+    expect(target.prepare(objects).all()).toEqual(source.prepare(objects).all());
     expect(target.prepare('SELECT key FROM rate_limits').all()).toEqual([{ key: 'a' }]);
+  });
+  it('creates triggers after the rows, so a trigger cannot refuse or change a row that is being restored', () => {
+    const schemaSql = ['CREATE INDEX i ON t (a);', 'CREATE TABLE t (a INTEGER);', "CREATE TRIGGER no_insert BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'no'); END;"].join('\n\n');
+    const { before, inserts, after } = buildStatements({ complete: { day: 'd', tables: ['t'], parts: { t: 1 } }, legacy: true, schemaSql, tables: { t: [{ v: { a: 1 } }] } });
+    const target = new DatabaseSync(':memory:');
+    for (const sql of [...before, ...inserts, ...after]) target.exec(sql);
+    expect(target.prepare('SELECT a FROM t').all()).toEqual([{ a: 1 }]);
+  });
+  it('refuses an old dump with a BLOB, naming the table, or whose table list differs from its schema', () => {
+    expect(() => buildStatements({ complete: { day: 'd', tables: ['t'], parts: { t: 1 } }, legacy: true, schemaSql: 'CREATE TABLE t (a);', tables: { t: [{ v: { a: [0, 255] } }] } })).toThrow(/table t of this old dump holds a BLOB/);
+    const dir = mkdtempSync(join(work, 'legacy-'));
+    writeFileSync(join(dir, 'schema.sql'), 'CREATE TABLE a (x);\n\nCREATE TABLE b (x);');
+    writeFileSync(join(dir, 'complete.json'), JSON.stringify({ day: 'd', tables: ['a'], parts: { a: 0 } }));
+    expect(() => readDump(dir, { legacyOk: true })).toThrow(/differ/);
   });
   it('refuses an old schema it cannot put in order', () => {
     expect(() => buildStatements({ complete: { day: 'd', tables: [], parts: {} }, legacy: true, schemaSql: 'ALTER TABLE t ADD x;', tables: {} })).toThrow(/cannot put in order/);

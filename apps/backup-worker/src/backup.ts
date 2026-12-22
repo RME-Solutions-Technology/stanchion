@@ -23,7 +23,7 @@ export interface BackupEnv {
   SOURCE: R2Bucket;
   BACKUP: R2Bucket;
   DB: D1Database;
-  /** Days to keep deleted objects, old versions, manifests and D1 dumps. Default 30, bounded 7-365. */
+  /** Days to keep deleted objects, old versions, manifests and D1 dumps (the newest complete dump stays until a newer one completes). Default 30, bounded 7-365. */
   BACKUP_RETENTION_DAYS?: string | number;
   /** Most objects copied in one run. Default 200, bounded 1-1000. */
   BACKUP_MAX_COPIES_PER_RUN?: string | number;
@@ -232,6 +232,8 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
   const began = Date.now(); // measured elapsed time, so completedAt follows startedAt even when a caller supplies the run time
   const tableRows = schema.results.filter((row) => row.type === 'table');
   const tables = tableRows.map((row) => row.name);
+  // An empty database is a wrong binding, not a dump: marking it complete would let the last real dump expire.
+  if (!tables.length) throw new Error('the database has no tables');
   const parts: Record<string, number> = {};
   const rows: Record<string, number> = {};
   const sha256: Record<string, string> = {};
@@ -329,7 +331,7 @@ async function pruneDated(env: BackupEnv, now: Date, retentionDays: number, pref
     const all = [...(await listAll(env.BACKUP, prefix)).keys()];
     const dayIn = (key: string) => key.slice(prefix.length, prefix.length + 10);
     const keepDay = prefix === DATABASE
-      ? all.filter((key) => key === `${prefix}${dayIn(key)}/complete.json`).map(dayIn).sort().pop()
+      ? all.filter((key) => /^\d{4}-\d{2}-\d{2}$/.test(dayIn(key)) && key === `${prefix}${dayIn(key)}/complete.json`).map(dayIn).sort().pop()
       : undefined;
     const keys = all.filter((key) => dayIn(key) < cutoff && dayIn(key) !== keepDay);
     await deleteKeys(env.BACKUP, keys);

@@ -72,10 +72,10 @@ export function readDump(dir, { legacyOk = false } = {}) {
   const schemaSql = readFileSync(join(dir, 'schema.sql'), 'utf8');
   if (!legacy) {
     if (sha256(schemaSql) !== complete.schemaSha256) throw new Error('refusing: schema.sql does not match its recorded SHA-256');
-    // Every table in the schema must be in the dump's table list, and the other way round: no silent empty table, no stray one.
-    const inSchema = [...schemaSql.matchAll(/^CREATE TABLE (?:IF NOT EXISTS )?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)/gm)].map((match) => match[1].replace(/^"|"$/g, '').replace(/""/g, '"'));
-    if ([...inSchema].sort().join('\n') !== [...complete.tables].sort().join('\n')) throw new Error('refusing: the tables in schema.sql and the tables in complete.json differ');
   }
+  // Every table in the schema must be in the dump's table list, and the other way round: no silent empty table, no stray one.
+  const inSchema = [...schemaSql.matchAll(/^CREATE TABLE (?:IF NOT EXISTS )?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)/gm)].map((match) => match[1].replace(/^"|"$/g, '').replace(/""/g, '"'));
+  if ([...inSchema].sort().join('\n') !== [...complete.tables].sort().join('\n')) throw new Error('refusing: the tables in schema.sql and the tables in complete.json differ');
   const tables = {};
   for (const table of complete.tables) {
     if (!/^[A-Za-z0-9_]+$/.test(table)) throw new Error(`refusing: odd table name in complete.json`);
@@ -124,6 +124,7 @@ export function buildStatements(dump) {
       const columns = Object.keys(row.v);
       if (!columns.length) continue;
       const kinds = row.k ?? {};
+      if (dump.legacy && Object.values(row.v).some((value) => value !== null && typeof value === 'object')) throw new Error(`refusing: table ${table} of this old dump holds a BLOB, which it did not store in a form this script can load`);
       const statement = `INSERT INTO ${quote(table)} (${columns.map(quote).join(', ')}) VALUES (${columns.map((column) => sqlLiteral(row.v[column], kinds[column])).join(', ')})`;
       // D1 refuses a statement over 100 KB. Say so now, naming the table, rather than failing half way through a load.
       if (Buffer.byteLength(statement) > MAX_STATEMENT_BYTES) throw new Error(`refusing: a row of table ${table} is too large to load as one D1 statement (${Buffer.byteLength(statement)} bytes, limit about 100000); restore that table by another route`);
@@ -179,7 +180,7 @@ export function main(argv) {
   // The dump is taken table by table, not as one snapshot, so a row deleted while it ran can leave a child row without its parent.
   const orphans = query(db, 'PRAGMA foreign_key_check');
   if (orphans.length) console.error(`WARNING: ${orphans.length} rows point at a parent row that is not in the dump (the dump is not one snapshot). The tables listed are: ${[...new Set(orphans.map((row) => row.table))].join(', ')}`);
-  console.log(`restore complete: every table count matches${orphans.length ? '' : ' and no row is missing its parent'}. ${dump.legacy ? 'This old dump had no hashes to check.' : 'The dump hashes matched before loading.'} Content was not re-hashed after loading.`);
+  console.log(`restore complete: every table count matches${orphans.length ? '' : ' and no row is missing its parent'}. ${dump.legacy ? 'This old dump had no hashes to check, and integers beyond 2^53 in it were already rounded.' : 'The dump hashes matched before loading.'} Content was not re-hashed after loading.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

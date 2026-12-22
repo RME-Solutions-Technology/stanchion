@@ -279,6 +279,14 @@ describe('database dump', () => {
     expect([...backup.objects.keys()].some((key) => key.startsWith('d1/2026-10-31/'))).toBe(false);
   });
 
+  it('fails the dump, rather than marking it complete, when the database has no tables', async () => {
+    const { backup, env } = setup();
+    const empty = new DatabaseSync(':memory:');
+    const DB = { prepare: (sql: string) => ({ all: async () => ({ results: empty.prepare(sql).all() }) }) } as unknown as D1Database;
+    expect(await runBackup({ ...env, DB } as BackupEnv, DAY)).toMatchObject({ databaseTables: null, databaseError: 'Error' });
+    expect(backup.objects.has('d1/2026-10-31/complete.json')).toBe(false);
+  });
+
   it('never prunes the newest complete dump while dumps keep failing, paused or not, and ignores an unfinished newer one', async () => {
     const { source, backup, env } = setup();
     await runBackup(env, DAY);
@@ -287,6 +295,8 @@ describe('database dump', () => {
     const parts = kept();
     expect(parts).toBeGreaterThan(20);
     backup.objects.set('d1/2026-11-02/schema.sql', { body: 'unfinished', etag: 'u' });
+    // An operator's own folder that is not a day must not be taken for the newest dump.
+    backup.objects.set('d1/last-good-/complete.json', { body: '{}', etag: 'o' });
     const broken = { ...env, DB: { prepare: () => { throw new Error('D1_ERROR: overloaded'); } } as unknown as D1Database } as BackupEnv;
     await runBackup(broken, later(60));
     expect(kept()).toBe(parts);

@@ -24,6 +24,8 @@ Notable changes to Stanchion are recorded here. The project follows
 - When an incoming-mail limit holds mail in Junk, one `inbound.rate_limited` entry per mailbox per hour is written to the audit log, so a manager can see it.
 - A shared mailbox now allows 600 incoming messages an hour by default (other mailboxes stay at 120). An explicit `INBOUND_MAILBOX_MESSAGES_PER_HOUR` still wins.
 - Mail whose HTML is too large or too deep to display is no longer bounced: it is delivered showing its plain-text part (or a short notice), with the original message attached as `original-message.eml` when it fits the attachment limit.
+- Backup Worker: the newest complete D1 dump is now kept until a newer one completes, even past `BACKUP_RETENTION_DAYS`, so failing dumps can't cost you the last good copy. A database with no tables no longer counts as a complete dump.
+- `scripts/restore-d1.mjs --legacy-ok` now loads dumps made by the first backup Worker, whose schema was not in restorable order.
 
 ## [0.9.0-beta.3] - 2026-11-23
 
