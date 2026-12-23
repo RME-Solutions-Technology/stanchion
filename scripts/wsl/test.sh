@@ -4,6 +4,7 @@
 #   <ref>  a branch, tag or commit (fetched from the repo, default origin of this checkout).
 # Work happens in a fresh copy under ~/cmail-gate (ext4, not /mnt/c). Never touches your checkout.
 # Heavy: take the heavy lock first (the Windows launcher _work\cmail-build\wsl-gate.sh does).
+# E2E_WORKERS=4 (set inside WSL) runs more phone-screen browsers on a bigger PC; the default is 2 to save memory.
 # NOT covered here: CodeQL (needs GitHub's hosted analysis; it stays a GitHub check, and is blocked while Actions is).
 set -euo pipefail
 REF=${1:?usage: test.sh <ref> [--only ...] [--nodes ...]}; shift || true
@@ -39,7 +40,7 @@ if [ "$ONLY" = all ] || [ "$ONLY" = e2e ]; then
   fnm exec --using=24 bash -c '
     set -e; pnpm install --frozen-lockfile >/dev/null
     pnpm exec playwright install --with-deps chromium >/dev/null
-    pnpm exec playwright test e2e/mobile/a11y.spec.ts e2e/mobile/smoke.spec.ts --project=pixel-7 --project=desktop-chrome --workers=2 --retries=1
+    pnpm exec playwright test e2e/mobile/a11y.spec.ts e2e/mobile/smoke.spec.ts --project=pixel-7 --project=desktop-chrome --workers="${E2E_WORKERS:-2}" --retries=1
     PERF_TIME_SCALE=4 E2E_SKIP_BUILD=1 pnpm exec playwright test e2e/mobile/perf.spec.ts --project=pixel-7 --workers=1 --retries=1
     E2E_SKIP_BUILD=1 pnpm exec playwright test e2e/mobile/focused-inbox.spec.ts --project=focused-inbox --no-deps --workers=1
   ' || { echo "FAIL e2e"; fail=1; }
