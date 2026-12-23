@@ -13,6 +13,14 @@ updates:
     groups:
       runtime-and-tooling:
         patterns: ['*']
+    ignore:
+      # apps/web stays on TypeScript 6 until typescript-eslint supports 7.
+      - dependency-name: typescript
+        update-types: [version-update:semver-major]
+      # 8.0.4 fails the build (EISDIR in restore_wasm_imports); try again on the next release.
+      - dependency-name: "@sveltejs/adapter-cloudflare"
+        versions: ["8.0.3", "8.0.4"]
+        update-types: [version-update:semver-major]
 
   - package-ecosystem: github-actions
     directory: /
