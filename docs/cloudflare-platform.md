@@ -82,7 +82,8 @@ A scheduled Worker (cron `23 * * * *`) with no URL.
   schema and a `complete.json` marker, and writes a manifest.
 - Copies of deleted objects, old versions, manifests and D1 exports are
   removed after `BACKUP_RETENTION_DAYS` (default 30, allowed 7 to 365).
-  Lowering it also shortens how far back you can restore D1.
+  Lowering it also shortens how far back you can restore D1. The one exception
+  is the newest complete D1 export: it is kept until a newer one completes.
 - It stops if the two buckets look swapped, or if too many objects vanish at
   once (`BACKUP_MAX_MISSING_SHARE`, default 20%, and never fewer than 25
   objects). That suggests a mistake or

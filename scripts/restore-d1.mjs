@@ -23,6 +23,8 @@ export const KNOWN_FORMATS = [2];
 export const SAFE_NAME = /^(stanchion|cmail)-(scratch|recovery|restore|drill)-[A-Za-z0-9._-]+$/;
 const MAX_STATEMENT_BYTES = 99_000;
 const MARKER ='-- stanchion: load the table rows now';
+const KIND = /^CREATE (?:UNIQUE )?(?:VIRTUAL )?(TABLE|INDEX|VIEW|TRIGGER)\b/i;
+const RANK = { TABLE: 0, INDEX: 1, VIEW: 2, TRIGGER: 3 };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -64,16 +66,16 @@ export function readDump(dir, { legacyOk = false } = {}) {
   if (!existsSync(completePath)) throw new Error('refusing: no complete.json in this folder (an unfinished dump is not restorable)');
   const complete = JSON.parse(readFileSync(completePath, 'utf8'));
   const legacy = complete.format === undefined;
-  if (legacy && !legacyOk) throw new Error('refusing: this dump has no format number (written before format 2); nothing in it can be verified, and integers beyond 2^53 in it are already rounded. Pass --legacy-ok only to load it knowingly with no checks at all');
+  if (legacy && !legacyOk) throw new Error('refusing: this dump has no format number (written before format 2); nothing in it can be verified, and integers beyond 2^53 in it are already rounded. Pass --legacy-ok only to load it knowingly, with no hash or row-count checks');
   if (!legacy && !KNOWN_FORMATS.includes(complete.format)) throw new Error(`refusing: dump format ${complete.format} is not known to this script (knows ${KNOWN_FORMATS.join(', ')})`);
   if (!existsSync(join(dir, 'schema.sql'))) throw new Error('refusing: no schema.sql in this folder');
   const schemaSql = readFileSync(join(dir, 'schema.sql'), 'utf8');
   if (!legacy) {
     if (sha256(schemaSql) !== complete.schemaSha256) throw new Error('refusing: schema.sql does not match its recorded SHA-256');
-    // Every table in the schema must be in the dump's table list, and the other way round: no silent empty table, no stray one.
-    const inSchema = [...schemaSql.matchAll(/^CREATE TABLE (?:IF NOT EXISTS )?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)/gm)].map((match) => match[1].replace(/^"|"$/g, '').replace(/""/g, '"'));
-    if ([...inSchema].sort().join('\n') !== [...complete.tables].sort().join('\n')) throw new Error('refusing: the tables in schema.sql and the tables in complete.json differ');
   }
+  // Every table in the schema must be in the dump's table list, and the other way round: no silent empty table, no stray one.
+  const inSchema = [...schemaSql.matchAll(/^CREATE TABLE (?:IF NOT EXISTS )?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)/gm)].map((match) => match[1].replace(/^"|"$/g, '').replace(/""/g, '"'));
+  if ([...inSchema].sort().join('\n') !== [...complete.tables].sort().join('\n')) throw new Error('refusing: the tables in schema.sql and the tables in complete.json differ');
   const tables = {};
   for (const table of complete.tables) {
     if (!/^[A-Za-z0-9_]+$/.test(table)) throw new Error(`refusing: odd table name in complete.json`);
@@ -100,6 +102,18 @@ export function readDump(dir, { legacyOk = false } = {}) {
 /** The SQL, in restorable order: schema before the marker, one INSERT per row, then the triggers. Statements carry no trailing semicolon. */
 export function buildStatements(dump) {
   const parts = dump.schemaSql.split(/\n\n(?=CREATE |-- stanchion)/).map((part) => part.trim()).filter(Boolean);
+  if (dump.legacy && !parts.some((part) => part.startsWith(MARKER))) {
+    // The first dumps listed the schema by type name (indexes before their tables, triggers before the rows) with no marker line.
+    // Put it in the order a restore needs. The sort is stable, so statements of one kind keep their order.
+    const rank = (part) => {
+      const kind = KIND.exec(part)?.[1].toUpperCase();
+      if (!kind) throw new Error('refusing: schema.sql of this old dump holds a statement this script cannot put in order');
+      return RANK[kind];
+    };
+    parts.sort((a, b) => rank(a) - rank(b));
+    const firstTrigger = parts.findIndex((part) => rank(part) === RANK.TRIGGER);
+    if (firstTrigger >= 0) parts.splice(firstTrigger, 0, MARKER);
+  }
   const marker = parts.findIndex((part) => part.startsWith(MARKER));
   const strip = (part) => part.replace(/;\s*$/, '');
   const before = (marker >= 0 ? parts.slice(0, marker) : parts).map(strip);
@@ -110,6 +124,7 @@ export function buildStatements(dump) {
       const columns = Object.keys(row.v);
       if (!columns.length) continue;
       const kinds = row.k ?? {};
+      if (dump.legacy && Object.values(row.v).some((value) => value !== null && typeof value === 'object')) throw new Error(`refusing: table ${table} of this old dump holds a BLOB, which it did not store in a form this script can load`);
       const statement = `INSERT INTO ${quote(table)} (${columns.map(quote).join(', ')}) VALUES (${columns.map((column) => sqlLiteral(row.v[column], kinds[column])).join(', ')})`;
       // D1 refuses a statement over 100 KB. Say so now, naming the table, rather than failing half way through a load.
       if (Buffer.byteLength(statement) > MAX_STATEMENT_BYTES) throw new Error(`refusing: a row of table ${table} is too large to load as one D1 statement (${Buffer.byteLength(statement)} bytes, limit about 100000); restore that table by another route`);
@@ -143,7 +158,7 @@ export function main(argv) {
   if (!SAFE_NAME.test(db)) throw new Error(`refusing: the database name "${db}" must look like stanchion-drill-<date>-scratch (start stanchion- or cmail-, then scratch, recovery, restore or drill, then a dash), so it can't be mistaken for production`);
   const dump = readDump(resolve(dir), { legacyOk: argv.includes('--legacy-ok') });
   const { before, inserts, after } = buildStatements(dump);
-  console.log(`dump ${dump.complete.day}: ${dump.complete.tables.length} tables, ${inserts.length} rows, verified${dump.legacy ? ' (legacy: counts only, no hashes)' : ' (format 2: counts and SHA-256)'}`);
+  console.log(`dump ${dump.complete.day}: ${dump.complete.tables.length} tables, ${inserts.length} rows, ${dump.legacy ? 'NOT verified (old dump: every part is present, but it recorded no counts or hashes)' : 'verified (format 2: counts and SHA-256)'}`);
   if (dryRun) return;
   const existing = query(db, "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'");
   if (existing[0].n !== 0) throw new Error(`refusing: ${db} already holds ${existing[0].n} tables; restore only into a new, empty database`);
@@ -165,7 +180,7 @@ export function main(argv) {
   // The dump is taken table by table, not as one snapshot, so a row deleted while it ran can leave a child row without its parent.
   const orphans = query(db, 'PRAGMA foreign_key_check');
   if (orphans.length) console.error(`WARNING: ${orphans.length} rows point at a parent row that is not in the dump (the dump is not one snapshot). The tables listed are: ${[...new Set(orphans.map((row) => row.table))].join(', ')}`);
-  console.log(`restore complete: every table count matches${orphans.length ? '' : ' and no row is missing its parent'}. The dump hashes matched before loading. Content was not re-hashed after loading; the check is the dump hashes plus the counts.`);
+  console.log(`restore complete: every table count matches${orphans.length ? '' : ' and no row is missing its parent'}. ${dump.legacy ? 'This old dump had no hashes to check, and integers beyond 2^53 in it were already rounded.' : 'The dump hashes matched before loading.'} Content was not re-hashed after loading.`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
