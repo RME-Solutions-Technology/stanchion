@@ -51,6 +51,8 @@ export interface BackupSummary {
   paused: string | null;
   databaseTables: number | null;
   databaseError: string | null;
+  /** The table being dumped when the dump failed (a schema name, never row content), or null. */
+  databaseFailedTable: string | null;
 }
 
 export class BackupRefused extends Error {}
@@ -63,6 +65,7 @@ const MISSING_STATE = 'state/missing.json';
 const ACK_STATE = 'state/acknowledged.json';
 const PENDING_STATE = 'state/pending-acknowledgement.json';
 const IDENTITY = 'state/backup-identity.json';
+export const IDENTITY_KEY = IDENTITY;
 const BACKUP_PREFIXES = [OBJECTS, VERSIONS, MANIFESTS, DATABASE, 'state/'];
 const SAMPLE_KEYS = 1000;
 const SKIP_SOURCE_PREFIXES = ['link-blocklist/'];
@@ -225,7 +228,7 @@ export function selectList(columns: string[]): string {
 const KIND_GROUP = 16;
 
 /** Write every table as NDJSON parts (paged by rowid, or by primary key for a WITHOUT ROWID table) plus the schema. Returns the table count. */
-async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promise<number> {
+async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date, progress: { table: string | null }): Promise<number> {
   const schema = await env.DB.prepare(
     "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY type, name",
   ).all<{ type: string; name: string; sql: string }>();
@@ -243,6 +246,7 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
     "SELECT m.name AS tbl, p.name AS name, p.pk AS pk FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name NOT LIKE '_cf_%' ORDER BY m.name, p.cid",
   ).all<{ tbl: string; name: string; pk: number }>();
   for (const { name: table, sql: tableSql } of tableRows) {
+    progress.table = table;
     const quoted = quoteIdentifier(table);
     const info = { results: columnInfo.results.filter((column) => column.tbl === table) };
     const columns = info.results.map((column) => column.name);
@@ -298,6 +302,7 @@ async function dumpDatabase(env: BackupEnv, day: string, startedAt: Date): Promi
     partSha256[table] = partHashes;
     sha256[table] = await sha256Hex(partHashes.join('\n'));
   }
+  progress.table = null;
   // Restorable order: tables, indexes, views, then triggers last. Triggers must be created AFTER the rows are
   // loaded (a trigger can refuse rows that were valid when written), so a restore runs everything above the
   // marker line, loads the NDJSON rows, then runs the rest.
@@ -480,11 +485,15 @@ export async function runBackup(env: BackupEnv, now = new Date()): Promise<Backu
   // 5. Once a day, the database.
   let databaseTables: number | null = null;
   let databaseError: string | null = null;
+  let databaseFailedTable: string | null = null;
+  const progress: { table: string | null } = { table: null };
   if (!(await env.BACKUP.head(`${DATABASE}${day}/complete.json`))) {
     try {
-      databaseTables = await dumpDatabase(env, day, now);
+      databaseTables = await dumpDatabase(env, day, now, progress);
     } catch (caught) {
       databaseError = errorName(caught);
+      // Only a failure inside the table loop names a table; schema reads fail before any table starts.
+      if (progress.table) databaseFailedTable = progress.table;
     }
   }
 
@@ -500,5 +509,6 @@ export async function runBackup(env: BackupEnv, now = new Date()): Promise<Backu
     paused,
     databaseTables,
     databaseError,
+    databaseFailedTable,
   };
 }
