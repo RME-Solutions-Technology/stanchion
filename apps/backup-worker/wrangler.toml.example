@@ -44,6 +44,18 @@ BACKUP_MAX_MISSING_SHARE = "0.2"
 # Only after checking the bindings, to accept a genuine large purge: the exact
 # "<count>:<code>" a paused run printed. Remove it after one run.
 # BACKUP_ACKNOWLEDGE_DELETIONS = "600:0123abcd"
+# Alert mail (also needs the [[send_email]] block below): who gets it and who it is from.
+# BACKUP_ALERT_TO = "ops@example.test"
+# BACKUP_ALERT_FROM = "backup@example.test"
+
+# Optional failure alert: one mail per problem per day, plus one when it clears.
+# Needs Cloudflare Email Service sending for the sender's domain, and the two
+# BACKUP_ALERT_* vars above. Without them no mail is sent.
+# A refused run mails only on the first run of the UTC day (hour 0), so keep the
+# hourly cron trigger above.
+# The same applies when the backup bucket's state cannot be read.
+# [[send_email]]
+# name = "EMAIL"
 
 [observability]
 enabled = true
