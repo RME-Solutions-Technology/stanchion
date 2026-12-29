@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { memoryBucket, setup } from './harness.node';
 import worker from './index';
 import { isDumpStale, reportRun, STATUS_KEY, type AlertEnv, type BackupStatus } from './alert';
@@ -38,25 +38,26 @@ describe('backup failure alert', () => {
     expect(status()).toMatchObject({ version: 1, lastRunAt: DAY.toISOString(), lastOkAt: DAY.toISOString(), lastDumpDay: '2026-10-31', consecutiveFailures: 0, lastProblem: [], lastAlertAt: null });
   });
 
-  it('sends one mail for a failing dump naming the table, not repeated within a day, again when the problem changes', async () => {
+  it('sends one mail for a failing dump naming the table, not repeated within a day, even when the table changes', async () => {
     const { env, mails, failing, run, status } = alertSetup();
     await expect(run(failing('mailboxes'), DAY)).rejects.toThrow('Stanchion backup: 0 copy failures, database Error');
     expect(mails).toHaveLength(1);
     expect(mails[0]).toMatchObject({ to: 'ops@example.test', from: 'backup@example.test', subject: 'Stanchion backup needs attention' });
     expect(mails[0].text).toContain('mailboxes');
     expect(mails[0].text).not.toMatch(/messages\/|attachments\/|objects\/|@|D1_ERROR/);
-    expect(status()).toMatchObject({ consecutiveFailures: 1, lastProblem: ['database:Error:mailboxes'], lastAlertKey: 'database:Error:mailboxes' });
+    expect(status()).toMatchObject({ consecutiveFailures: 1, lastProblem: ['database:Error'], alertOpen: true, alertedAt: { 'database:Error': DAY.toISOString() } });
 
     await expect(run(failing('mailboxes'), at(1))).rejects.toThrow();
     expect(mails).toHaveLength(1);
     expect(status().consecutiveFailures).toBe(2);
 
     await expect(run(failing('rate_limits'), at(2))).rejects.toThrow();
-    expect(mails).toHaveLength(2);
-    expect(mails[1].text).toContain('rate_limits');
+    await expect(run(failing('mailboxes'), at(3))).rejects.toThrow();
+    expect(mails).toHaveLength(1); // alternating tables are one problem, still once a day
 
     await expect(run(failing('rate_limits'), at(2 + 25))).rejects.toThrow();
-    expect(mails).toHaveLength(3); // the same problem again after 24 hours
+    expect(mails).toHaveLength(2); // the same problem again after 24 hours
+    expect(mails[1].text).toContain('rate_limits');
     expect(env.BACKUP).toBeDefined();
   });
 
@@ -89,7 +90,7 @@ describe('backup failure alert', () => {
 
     // And reportRun mails for it, from a run that looks clean.
     const clean: BackupSummary = { day: '2026-11-01', sourceObjects: 2, copied: 0, copyFailures: 0, pendingCopies: 0, markedMissing: 0, pruned: 0, manifestComplete: true, paused: null, databaseTables: null, databaseError: null, databaseFailedTable: null };
-    backup.objects.set(STATUS_KEY, { body: JSON.stringify({ version: 1, firstRunAt: first.toISOString(), lastRunAt: at(39).toISOString(), lastOkAt: null, lastDumpDay: '2026-10-31', consecutiveFailures: 0, copyFailureStreak: 0, lastProblem: [], lastAlertAt: null, lastAlertKey: null }), etag: 's' });
+    backup.objects.set(STATUS_KEY, { body: JSON.stringify({ version: 1, firstRunAt: first.toISOString(), lastRunAt: at(39).toISOString(), lastOkAt: null, lastDumpDay: '2026-10-31', consecutiveFailures: 0, copyFailureStreak: 0, lastProblem: [], lastAlertAt: null, alertedAt: {}, alertOpen: false }), etag: 's' });
     await reportRun(env, { summary: clean }, at(30));
     expect(mails).toHaveLength(0);
     await reportRun(env, { summary: clean }, at(40));
@@ -115,7 +116,7 @@ describe('backup failure alert', () => {
     await expect(run(failing('mailboxes'), DAY)).rejects.toThrow();
     await run(env, at(1));
     expect(mails.map((mail) => mail.subject)).toEqual(['Stanchion backup needs attention', 'Stanchion backup recovered']);
-    expect(status()).toMatchObject({ consecutiveFailures: 0, lastAlertKey: null, lastOkAt: at(1).toISOString() });
+    expect(status()).toMatchObject({ consecutiveFailures: 0, alertOpen: false, lastOkAt: at(1).toISOString() });
     await run(env, at(2));
     expect(mails).toHaveLength(2);
   });
@@ -151,7 +152,64 @@ describe('backup failure alert', () => {
     expect(mails).toHaveLength(0);
     await expect(run(env, new Date('2026-11-01T00:23:00Z'))).rejects.toThrow('non-backup keys');
     expect(mails).toHaveLength(1);
-    expect(mails[0].text).toContain('failed before finishing');
+    expect(mails[0].text).toContain('refused: check the SOURCE and BACKUP bindings; nothing was written');
+    expect(mails[0].text).not.toContain('recovery mail follows');
     expect(backup.objects.has(STATUS_KEY)).toBe(false);
+  });
+
+  it('a first copy failure after a failed dump is not a recovery and does not reset lastOkAt', async () => {
+    const { env, source, mails, failing, run, status } = alertSetup();
+    await run(env, DAY); // clean: lastOkAt = DAY
+    await expect(run(failing('mailboxes'), at(21))).rejects.toThrow();
+    expect(mails).toHaveLength(1);
+    const flaky = memoryBucket({ failGet: (key) => key === 'attachments/a/1' });
+    for (const [key, value] of source.objects) flaky.objects.set(key, value);
+    flaky.objects.delete('attachments/a/1');
+    flaky.objects.set('attachments/new/1', { body: 'x', etag: 'n' });
+    await expect(run({ ...env, SOURCE: { ...flaky, get: async (key: string) => { if (key === 'attachments/new/1') throw new Error('R2 get failed'); return flaky.get(key); } } } as unknown as AlertEnv, at(22))).rejects.toThrow('1 copy failures');
+    expect(mails.map((mail) => mail.subject)).toEqual(['Stanchion backup needs attention']);
+    expect(status().lastOkAt).toBe(DAY.toISOString());
+    expect(status().alertOpen).toBe(true);
+    expect(status().consecutiveFailures).toBe(2);
+  });
+
+  it('keeps once-a-day through fail, ok, fail within 24 hours', async () => {
+    const { env, mails, failing, run } = alertSetup();
+    await expect(run(failing('mailboxes'), DAY)).rejects.toThrow();
+    await run(env, at(1));
+    await expect(run(failing('rate_limits'), at(23))).rejects.toThrow();
+    expect(mails.map((mail) => mail.subject)).toEqual(['Stanchion backup needs attention', 'Stanchion backup recovered']);
+  });
+
+  it('still tries a mail at hour 0 when BACKUP head, list and put all throw, and rethrows the original error', async () => {
+    const { backup, env, mails, run } = alertSetup();
+    const broken = { ...backup, head: async () => { throw new Error('head down'); }, list: async () => { throw new Error('list down'); }, put: async () => { throw new Error('put down'); }, get: async () => { throw new Error('get down'); } };
+    const target = { ...env, BACKUP: broken } as unknown as AlertEnv;
+    await expect(run(target, new Date('2026-11-01T00:23:00Z'))).rejects.toThrow('down');
+    expect(mails).toHaveLength(1);
+    await expect(run(target, new Date('2026-11-01T05:23:00Z'))).rejects.toThrow('down');
+    expect(mails).toHaveLength(1);
+  });
+
+  it('does not reset history or write status when the status read fails', async () => {
+    const { backup, env, run } = alertSetup();
+    await run(env, DAY);
+    const before = backup.objects.get(STATUS_KEY)!.body;
+    const target = { ...env, BACKUP: { ...backup, get: async (key: string) => { if (key === STATUS_KEY) throw new Error('read down'); return backup.get(key); } } } as unknown as AlertEnv;
+    await run(target, at(1));
+    expect(backup.objects.get(STATUS_KEY)!.body).toBe(before);
+  });
+
+  it('warns without the value when EMAIL is bound but an address is malformed', async () => {
+    const { failing, env, run } = alertSetup();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(run(failing('mailboxes'), DAY)).rejects.toThrow();
+    expect(warn).not.toHaveBeenCalled();
+    const bad = { ...failing('mailboxes'), BACKUP_ALERT_TO: 'not-an-address-secret' } as AlertEnv;
+    await expect(run(bad, at(30))).rejects.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('secret');
+    warn.mockRestore();
+    expect(env).toBeDefined();
   });
 });

@@ -51,6 +51,8 @@ BACKUP_MAX_MISSING_SHARE = "0.2"
 # Optional failure alert: one mail per problem per day, plus one when it clears.
 # Needs Cloudflare Email Service sending for the sender's domain, and the two
 # BACKUP_ALERT_* vars above. Without them no mail is sent.
+# A refused run mails only on the first run of the UTC day (hour 0), so keep the
+# hourly cron trigger above.
 # [[send_email]]
 # name = "EMAIL"
 

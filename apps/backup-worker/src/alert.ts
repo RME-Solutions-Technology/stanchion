@@ -3,7 +3,7 @@
 // Each run records `state/status.json` in the BACKUP bucket (counts, class names and
 // a table name only: no keys, content or addresses) and, if something is wrong, sends
 // at most one mail per problem per day through an optional `EMAIL` send binding.
-// With the binding or either address unset nothing is sent and nothing else changes.
+// With the binding or either address unset no mail is sent; the status file is still written.
 // A send problem can never change the run result: every step here is best-effort.
 import { BackupRefused, IDENTITY_KEY, type BackupEnv, type BackupSummary } from './backup';
 
@@ -38,8 +38,10 @@ export interface BackupStatus {
   /** Stable problem keys from the latest run (class names and table names only). */
   lastProblem: string[];
   lastAlertAt: string | null;
-  /** The problem keys the last alert mail was sent for; null once recovery was mailed. */
-  lastAlertKey: string | null;
+  /** When each problem key was last mailed. Entries are kept through recovery and pruned after 24 hours. */
+  alertedAt: Record<string, string>;
+  /** True from a sent alert until the recovery mail was sent. */
+  alertOpen: boolean;
 }
 
 /** What one run turned out to be: it returned a summary, or it threw. */
@@ -52,15 +54,24 @@ export interface Problem {
 
 const errorName = (caught: unknown) => (caught instanceof Error ? caught.name : 'UnknownError');
 
+/** The stored status, or null when there is none or it is not valid JSON. A read error throws. */
 async function readStatus(bucket: R2Bucket): Promise<BackupStatus | null> {
+  const object = await bucket.get(STATUS_KEY);
+  if (!object) return null;
+  let parsed: Partial<BackupStatus> | null;
   try {
-    const object = await bucket.get(STATUS_KEY);
-    if (!object) return null;
-    const parsed = JSON.parse(await object.text()) as Partial<BackupStatus>;
-    return parsed && parsed.version === 1 && typeof parsed.firstRunAt === 'string' ? (parsed as BackupStatus) : null;
-  } catch {
-    return null;
+    parsed = JSON.parse(await object.text()) as Partial<BackupStatus> | null;
+  } catch (caught) {
+    if (caught instanceof SyntaxError) return null;
+    throw caught;
   }
+  if (!parsed || parsed.version !== 1 || typeof parsed.firstRunAt !== 'string') return null;
+  const legacy = parsed as Partial<BackupStatus> & { lastAlertKey?: string | null };
+  return {
+    ...(parsed as BackupStatus),
+    alertedAt: parsed.alertedAt && typeof parsed.alertedAt === 'object' ? parsed.alertedAt : {},
+    alertOpen: typeof parsed.alertOpen === 'boolean' ? parsed.alertOpen : Boolean(legacy.lastAlertKey),
+  };
 }
 
 /**
@@ -95,14 +106,17 @@ export async function isDumpStale(bucket: R2Bucket, now: Date, firstRunAt: Date)
 export function runProblems(outcome: RunOutcome, copyFailureStreak: number): Problem[] {
   if ('thrown' in outcome) {
     const name = errorName(outcome.thrown);
-    return [{ key: `run-failed:${name}`, text: `The backup run failed before finishing (${name}). Check the Worker's log; nothing was changed by the failed run.` }];
+    if (outcome.thrown instanceof BackupRefused) {
+      return [{ key: 'refused', text: 'The backup run was refused: check the SOURCE and BACKUP bindings; nothing was written.' }];
+    }
+    return [{ key: `run-failed:${name}`, text: `The backup run failed before finishing (${name}). Check the Worker's log.` }];
   }
   const { summary } = outcome;
   const problems: Problem[] = [];
-  if (summary.paused) problems.push({ key: 'paused', text: 'The run paused: the mail bucket looks wrong or a large share of backed-up objects is missing from it. Nothing was copied or deleted. The Worker log has the details and the acknowledgement code.' });
+  if (summary.paused) problems.push({ key: 'paused', text: 'The run paused: the mail bucket looks wrong or a large share of backed-up objects is missing from it. No mail objects were copied or deleted. The Worker log has the details and the acknowledgement code.' });
   if (summary.databaseError) {
     const table = summary.databaseFailedTable ? `, table ${summary.databaseFailedTable}` : '';
-    problems.push({ key: `database:${summary.databaseError}:${summary.databaseFailedTable ?? ''}`, text: `The database dump failed (${summary.databaseError}${table}).` });
+    problems.push({ key: `database:${summary.databaseError}`, text: `The database dump failed (${summary.databaseError}${table}).` });
   }
   if (copyFailureStreak >= COPY_FAILURE_STREAK) {
     problems.push({ key: 'copy-failures', text: `Object copies have failed on ${copyFailureStreak} runs in a row (${summary.copyFailures} this run).` });
@@ -114,7 +128,12 @@ const validAddress = (value: unknown): value is string => typeof value === 'stri
 
 /** Best-effort send. Returns true only when the mail was handed to the binding. */
 async function sendMail(env: AlertEnv, subject: string, lines: string[]): Promise<boolean> {
-  if (!env.EMAIL || !validAddress(env.BACKUP_ALERT_TO) || !validAddress(env.BACKUP_ALERT_FROM)) return false;
+  if (!env.EMAIL) return false;
+  if (!validAddress(env.BACKUP_ALERT_TO) || !validAddress(env.BACKUP_ALERT_FROM)) {
+    // Only when alerts were switched on (EMAIL bound) but an address is missing or malformed; never log the value.
+    if (env.BACKUP_ALERT_TO !== undefined || env.BACKUP_ALERT_FROM !== undefined) console.warn('cmail backup: BACKUP_ALERT_TO or BACKUP_ALERT_FROM is not a valid address; no alert mail sent');
+    return false;
+  }
   try {
     await env.EMAIL.send({ from: env.BACKUP_ALERT_FROM.trim(), to: env.BACKUP_ALERT_TO.trim(), subject, text: lines.join('\n') });
     return true;
@@ -137,36 +156,65 @@ export async function reportRun(env: AlertEnv, outcome: RunOutcome, now: Date): 
     const summary = 'summary' in outcome ? outcome.summary : undefined;
     const refused = 'thrown' in outcome && outcome.thrown instanceof BackupRefused;
     // A refused run means BACKUP may be the mail bucket, so the status file is never written there and
-    // there is no state to rate-limit with: mail only on the first hourly run of the UTC day.
+    // there is no state to rate-limit with: mail only on the first hourly run of the UTC day (this needs an hourly cron).
     // Any other failure writes only where this Worker's own identity file proves it is a backup bucket.
-    const canKeepState = !refused && (!thrown || Boolean(await env.BACKUP.head(IDENTITY_KEY)));
-    const previous = canKeepState ? await readStatus(env.BACKUP) : null;
+    let canKeepState = !refused;
+    if (canKeepState && thrown) {
+      try {
+        canKeepState = Boolean(await env.BACKUP.head(IDENTITY_KEY));
+      } catch {
+        canKeepState = false;
+      }
+    }
+    let previous: BackupStatus | null = null;
+    if (canKeepState) {
+      try {
+        previous = await readStatus(env.BACKUP);
+      } catch (caught) {
+        // A read error is not "no status": do not rewrite history, and fall back to the once-a-day mail gate.
+        console.error('cmail backup: status read failed', { error: errorName(caught) });
+        canKeepState = false;
+      }
+    }
     const nowText = now.toISOString();
 
     const copyFailureStreak = summary
       ? (summary.copyFailures > 0 ? (previous?.copyFailureStreak ?? 0) + 1 : 0)
       : previous?.copyFailureStreak ?? 0;
     const problems = runProblems(outcome, copyFailureStreak);
-    if (canKeepState && !problems.length && (await isDumpStale(env.BACKUP, now, new Date(previous?.firstRunAt ?? nowText)))) {
-      problems.push({ key: 'stale-dump', text: 'No complete database dump has finished in the last 36 hours.' });
+    if (canKeepState && !problems.length) {
+      let stale = false; // 'unknown' counts as not stale: it must never lose the status write
+      try {
+        stale = await isDumpStale(env.BACKUP, now, new Date(previous?.firstRunAt ?? nowText));
+      } catch (caught) {
+        console.error('cmail backup: stale check failed', { error: errorName(caught) });
+      }
+      if (stale) problems.push({ key: 'stale-dump', text: 'No complete database dump has finished in the last 36 hours.' });
     }
-    const key = problems.map((problem) => problem.key).sort().join('|');
+    // A clean run: no problem, no stale dump and no failed object copy (a first copy failure is not yet a problem).
+    const runOk = !problems.length && !!summary && summary.copyFailures === 0;
 
     let lastAlertAt = previous?.lastAlertAt ?? null;
-    let lastAlertKey = previous?.lastAlertKey ?? null;
+    let alertOpen = previous?.alertOpen ?? false;
+    const alertedAt: Record<string, string> = {};
+    for (const [problemKey, when] of Object.entries(previous?.alertedAt ?? {})) {
+      if (now.getTime() - Date.parse(when) < REALERT_AFTER_MS) alertedAt[problemKey] = when;
+    }
     if (problems.length) {
       const due = canKeepState
-        ? lastAlertKey !== key || !lastAlertAt || now.getTime() - Date.parse(lastAlertAt) >= REALERT_AFTER_MS
+        ? problems.some((problem) => !alertedAt[problem.key])
         : now.getUTCHours() === 0;
-      if (due && (await sendMail(env, SUBJECT_PROBLEM, [...problems.map((problem) => problem.text), '', 'This mail repeats at most once a day while the problem lasts, and a recovery mail follows when it clears.']))) {
+      const closing = canKeepState ? 'This mail repeats at most once a day while the problem lasts, and a recovery mail follows when it clears.' : 'This mail repeats at most once a day while the problem lasts.';
+      if (due && (await sendMail(env, SUBJECT_PROBLEM, [...problems.map((problem) => problem.text), '', closing]))) {
         lastAlertAt = nowText;
-        lastAlertKey = key;
+        alertOpen = true;
+        for (const problem of problems) alertedAt[problem.key] = nowText;
       }
-    } else if (lastAlertKey) {
-      // Only an alert that was really sent is followed by a recovery mail.
+    } else if (runOk && alertOpen) {
+      // Only an alert that was really sent is followed by a recovery mail, and only after a clean run.
       if (await sendMail(env, SUBJECT_RECOVERED, ['The Stanchion backup is working again.'])) {
         lastAlertAt = null;
-        lastAlertKey = null;
+        alertOpen = false;
       }
     }
 
@@ -175,13 +223,14 @@ export async function reportRun(env: AlertEnv, outcome: RunOutcome, now: Date): 
       version: 1,
       firstRunAt: previous?.firstRunAt ?? nowText,
       lastRunAt: nowText,
-      lastOkAt: problems.length ? previous?.lastOkAt ?? null : nowText,
+      lastOkAt: runOk ? nowText : previous?.lastOkAt ?? null,
       lastDumpDay: summary && summary.databaseTables !== null ? summary.day : previous?.lastDumpDay ?? null,
-      consecutiveFailures: problems.length ? (previous?.consecutiveFailures ?? 0) + 1 : 0,
+      consecutiveFailures: runOk ? 0 : (previous?.consecutiveFailures ?? 0) + 1,
       copyFailureStreak,
       lastProblem: problems.map((problem) => problem.key).sort(),
       lastAlertAt,
-      lastAlertKey,
+      alertedAt,
+      alertOpen,
     };
     await env.BACKUP.put(STATUS_KEY, JSON.stringify(status), { httpMetadata: { contentType: 'application/json' } });
   } catch (caught) {
