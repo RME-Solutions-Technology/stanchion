@@ -200,15 +200,66 @@ export async function reportRun(env: AlertEnv, outcome: RunOutcome, now: Date): 
     for (const [problemKey, when] of Object.entries(previous?.alertedAt ?? {})) {
       if (now.getTime() - Date.parse(when) < REALERT_AFTER_MS) alertedAt[problemKey] = when;
     }
+    const buildStatus = (): BackupStatus => ({
+      version: 1,
+      firstRunAt: previous?.firstRunAt ?? nowText,
+      lastRunAt: nowText,
+      lastOkAt: runOk ? nowText : previous?.lastOkAt ?? null,
+      lastDumpDay: summary && summary.databaseTables !== null ? summary.day : previous?.lastDumpDay ?? null,
+      consecutiveFailures: runOk ? 0 : (previous?.consecutiveFailures ?? 0) + 1,
+      copyFailureStreak,
+      lastProblem: problems.map((problem) => problem.key).sort(),
+      lastAlertAt,
+      alertedAt: { ...alertedAt },
+      alertOpen,
+    });
+    const saveStatus = () => env.BACKUP.put(STATUS_KEY, JSON.stringify(buildStatus()), { httpMetadata: { contentType: 'application/json' } });
+
     if (problems.length) {
-      const due = canKeepState
+      let due = canKeepState
         ? problems.some((problem) => !alertedAt[problem.key])
         : now.getUTCHours() === 0;
-      const closing = canKeepState ? 'This mail repeats at most once a day while the problem lasts, and a recovery mail follows when it clears.' : 'This mail repeats at most once a day while the problem lasts.';
-      if (due && (await sendMail(env, SUBJECT_PROBLEM, [...problems.map((problem) => problem.text), '', closing]))) {
+      const oldLastAlertAt = lastAlertAt;
+      const oldAlertOpen = alertOpen;
+      const oldAlertedAt = { ...alertedAt };
+      let saved = false;
+      if (due && canKeepState) {
+        // Record the alert BEFORE sending, so a bucket that can be read but not written cannot mail every hour.
         lastAlertAt = nowText;
         alertOpen = true;
         for (const problem of problems) alertedAt[problem.key] = nowText;
+        try {
+          await saveStatus();
+          saved = true;
+        } catch (caught) {
+          console.error('cmail backup: status write failed', { error: errorName(caught) });
+          canKeepState = false;
+          lastAlertAt = oldLastAlertAt;
+          alertOpen = oldAlertOpen;
+          for (const key of Object.keys(alertedAt)) delete alertedAt[key];
+          Object.assign(alertedAt, oldAlertedAt);
+          due = now.getUTCHours() === 0;
+        }
+      }
+      if (due) {
+        const closing = canKeepState ? 'This mail repeats at most once a day while the problem lasts, and a recovery mail follows when it clears.' : 'This mail repeats at most once a day while the problem lasts.';
+        const sent = await sendMail(env, SUBJECT_PROBLEM, [...problems.map((problem) => problem.text), '', closing]);
+        if (sent) {
+          lastAlertAt = nowText;
+          alertOpen = true;
+          for (const problem of problems) alertedAt[problem.key] = nowText;
+        } else if (saved) {
+          // The send failed: put the old values back so the next run retries. If this write fails too, ignore it.
+          lastAlertAt = oldLastAlertAt;
+          alertOpen = oldAlertOpen;
+          for (const key of Object.keys(alertedAt)) delete alertedAt[key];
+          Object.assign(alertedAt, oldAlertedAt);
+          try {
+            await saveStatus();
+          } catch (caught) {
+            console.error('cmail backup: status rollback failed', { error: errorName(caught) });
+          }
+        }
       }
     } else if (runOk && alertOpen) {
       // Only an alert that was really sent is followed by a recovery mail, and only after a clean run.
@@ -219,20 +270,7 @@ export async function reportRun(env: AlertEnv, outcome: RunOutcome, now: Date): 
     }
 
     if (!canKeepState) return;
-    const status: BackupStatus = {
-      version: 1,
-      firstRunAt: previous?.firstRunAt ?? nowText,
-      lastRunAt: nowText,
-      lastOkAt: runOk ? nowText : previous?.lastOkAt ?? null,
-      lastDumpDay: summary && summary.databaseTables !== null ? summary.day : previous?.lastDumpDay ?? null,
-      consecutiveFailures: runOk ? 0 : (previous?.consecutiveFailures ?? 0) + 1,
-      copyFailureStreak,
-      lastProblem: problems.map((problem) => problem.key).sort(),
-      lastAlertAt,
-      alertedAt,
-      alertOpen,
-    };
-    await env.BACKUP.put(STATUS_KEY, JSON.stringify(status), { httpMetadata: { contentType: 'application/json' } });
+    await saveStatus();
   } catch (caught) {
     console.error('cmail backup: status report failed', { error: errorName(caught) });
   }

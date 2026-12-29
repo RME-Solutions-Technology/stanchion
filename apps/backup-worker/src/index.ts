@@ -10,8 +10,8 @@ export default {
     try {
       summary = await runBackup(env, now);
     } catch (caught) {
-      // A BackupRefused (wrong or shared bucket, mass disappearance) throws here,
-      // so the run shows as failed in Cron Trigger history and nothing changed.
+      // A BackupRefused (wrong or shared bucket) throws before anything is written; any other error may leave a partial run.
+      // Both show as failed in Cron history.
       await reportRun(env, { thrown: caught }, now);
       throw caught;
     }

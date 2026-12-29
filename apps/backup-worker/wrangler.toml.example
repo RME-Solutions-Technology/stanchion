@@ -53,6 +53,7 @@ BACKUP_MAX_MISSING_SHARE = "0.2"
 # BACKUP_ALERT_* vars above. Without them no mail is sent.
 # A refused run mails only on the first run of the UTC day (hour 0), so keep the
 # hourly cron trigger above.
+# The same applies when the backup bucket's state cannot be read.
 # [[send_email]]
 # name = "EMAIL"
 

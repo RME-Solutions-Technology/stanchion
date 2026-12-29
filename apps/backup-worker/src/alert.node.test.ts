@@ -191,6 +191,26 @@ describe('backup failure alert', () => {
     expect(mails).toHaveLength(1);
   });
 
+  it('mails once, not hourly, when BACKUP can be read but not written', async () => {
+    const { backup, env, mails, run } = alertSetup();
+    const target = { ...env, BACKUP: { ...backup, put: async () => { throw new Error('put down'); } } } as unknown as AlertEnv;
+    for (const hour of [0, 1, 2]) {
+      await expect(run(target, new Date(`2026-11-01T0${hour}:23:00Z`))).rejects.toThrow('put down');
+    }
+    expect(mails).toHaveLength(1);
+  });
+
+  it('migrates an old status file with lastAlertKey: alert open, nothing recorded, at most one extra mail', async () => {
+    const { backup, failing, mails, run, status } = alertSetup();
+    const old = { version: 1, firstRunAt: DAY.toISOString(), lastRunAt: DAY.toISOString(), lastOkAt: null, lastDumpDay: null, consecutiveFailures: 1, copyFailureStreak: 0, lastProblem: ['database:Error'], lastAlertAt: DAY.toISOString(), lastAlertKey: 'database:Error' };
+    await backup.put(STATUS_KEY, JSON.stringify(old));
+    await expect(run(failing('mailboxes'), at(1))).rejects.toThrow();
+    await expect(run(failing('mailboxes'), at(2))).rejects.toThrow();
+    expect(mails.length).toBeLessThanOrEqual(1);
+    expect(status().alertOpen).toBe(true);
+    expect(Object.keys(status().alertedAt).length).toBeGreaterThan(0);
+  });
+
   it('does not reset history or write status when the status read fails', async () => {
     const { backup, env, run } = alertSetup();
     await run(env, DAY);
