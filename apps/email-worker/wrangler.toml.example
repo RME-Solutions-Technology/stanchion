@@ -52,6 +52,15 @@ simple.period = 60
 [[send_email]]
 name = "EMAIL"
 
+# Optional backup watchdog (read-only). Bind the backup bucket here and set
+# BACKUP_ALERT_TO and BACKUP_ALERT_FROM (same values as the backup Worker) to get
+# one mail a day, from the 17 3 * * * cron, if the backup Worker stopped running
+# or has had no clean run for 36 hours. Unbound means off. Nothing is written to
+# the bucket. See docs/deployment.md, "Automated backups".
+# [[r2_buckets]]
+# binding = "BACKUP_STATUS"
+# bucket_name = "stanchion-backup"
+
 # Optional bounce and complaint feedback. Create a queue, subscribe it to each
 # sending domain's Email Sending events, then uncomment this block and deploy.
 # Production only: the preview Worker sends nothing, so it needs no consumer.
