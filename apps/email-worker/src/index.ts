@@ -70,6 +70,7 @@ import {
   type InboundGuardEnv,
 } from './inbound-guard';
 import { mailRejectCode, recordUsage } from '@stanchion/shared/usage';
+import { runBackupWatchdog, type BackupWatchdogEnv } from './backup-watchdog';
 import { runRetention, type RetentionEnv } from './retention';
 import { handleDeliveryEventBatch } from './delivery-events';
 
@@ -81,7 +82,7 @@ export {
   reserveInboundDeliveryHolding,
 } from './inbound-guard';
 
-interface Env extends RetentionEnv, PushEnvironment, InboundGuardEnv, M365SyncWorkerEnv, M365PermsWorkerEnv, CopyBackWorkerEnv, StandbyEnv, ExchangeMirrorEnv, GraphMirrorEnv, VaultKeyEnv, Omit<WelcomeWorkerEnv, 'DB' | 'EMAIL' | 'MAIL_DOMAIN'> {
+interface Env extends RetentionEnv, Omit<BackupWatchdogEnv, 'EMAIL'>, PushEnvironment, InboundGuardEnv, M365SyncWorkerEnv, M365PermsWorkerEnv, CopyBackWorkerEnv, StandbyEnv, ExchangeMirrorEnv, GraphMirrorEnv, VaultKeyEnv, Omit<WelcomeWorkerEnv, 'DB' | 'EMAIL' | 'MAIL_DOMAIN'> {
   /** Subrequests one Exchange journal report may use for filing (docs/exchange-mirror.md). */
   M365_JOURNAL_SUBREQUEST_BUDGET?: string | number;
   /** Native Cloudflare Email Service binding used by the private service endpoint. */
@@ -1094,6 +1095,12 @@ const worker = {
       }));
       return;
     }
+    // Backup watchdog (docs/deployment.md, "Automated backups"): read-only, off unless BACKUP_STATUS is bound.
+    ctx.waitUntil(runBackupWatchdog(env).then((result) => {
+      if (result.status === 'problem') console.warn('Backup watchdog', { problems: result.problems.length, mailed: result.mailed });
+    }, (caught: unknown) => {
+      console.error('Backup watchdog failed', { error: caught instanceof Error ? caught.name : 'UnknownError' });
+    }));
     ctx.waitUntil(runRetention(env));
   },
 
