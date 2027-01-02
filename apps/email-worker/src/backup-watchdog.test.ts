@@ -70,11 +70,31 @@ describe('backup watchdog', () => {
     const failingRead = setup(new Error('r2 down'));
     expect(await runBackupWatchdog(failingRead.env, NOW)).toMatchObject({ status: 'problem', mailed: true });
     expect(failingRead.mails[0].text).not.toContain('r2 down');
+    expect(failingRead.mails[0].subject).toContain('unreadable');
+    expect(failingRead.mails[0].subject).not.toContain('stopped');
   });
 
   it('keeps addresses and keys out of the mail body', async () => {
     const { env, mails } = setup(statusText(9, 9));
     await runBackupWatchdog(env, NOW);
     expect(mails[0].text).not.toMatch(/@|objects\/|messages\//);
+  });
+
+  it('applies the 3 hour run limit exactly at the boundary', () => {
+    expect(assessStatus(statusText(2.99, 0.5), NOW)).toEqual([]);
+    expect(assessStatus(statusText(3, 0.5), NOW)).toEqual([]);
+    expect(assessStatus(statusText(3.01, 0.5), NOW)).toEqual([expect.stringContaining('has not run for')]);
+  });
+
+  it('applies the 36 hour clean-run limit exactly at the boundary', () => {
+    expect(assessStatus(statusText(0.5, 35.99), NOW)).toEqual([]);
+    expect(assessStatus(statusText(0.5, 36), NOW)).toEqual([]);
+    expect(assessStatus(statusText(0.5, 36.01), NOW)).toEqual([expect.stringContaining('clean backup run')]);
+  });
+
+  it('does not alert or throw for a lastRunAt in the future', async () => {
+    const { env, mails } = setup(statusText(-2, -2));
+    expect(await runBackupWatchdog(env, NOW)).toEqual({ status: 'ok' });
+    expect(mails).toEqual([]);
   });
 });

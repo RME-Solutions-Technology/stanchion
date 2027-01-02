@@ -9,6 +9,8 @@
 export const RUN_STALE_AFTER_MS = 3 * 60 * 60 * 1000;
 /** The last clean run (which includes a fresh database dump) must be this recent. */
 export const OK_STALE_AFTER_MS = 36 * 60 * 60 * 1000;
+const SUBJECT_STOPPED = 'Stanchion backup watchdog: backup looks stopped';
+const SUBJECT_UNREADABLE = 'Stanchion backup watchdog: backup status unreadable';
 export const BACKUP_STATUS_KEY = 'state/status.json';
 
 /** The part of Cloudflare's send binding this check uses. */
@@ -64,14 +66,14 @@ export async function runBackupWatchdog(env: BackupWatchdogEnv, now: Date = new 
   } catch (caught) {
     console.error('Backup watchdog could not read the status file', { error: errorName(caught) });
     // An unreadable bucket is itself worth a mail, but a read error here is not proof the backup is down.
-    return { status: 'problem', problems: ['The backup status file could not be read.'], mailed: await mail(env, ['The backup status file could not be read.']) };
+    return { status: 'problem', problems: ['The backup status file could not be read.'], mailed: await mail(env, ['The backup status file could not be read.'], SUBJECT_UNREADABLE) };
   }
   const problems = assessStatus(text, now);
   if (!problems.length) return { status: 'ok' };
-  return { status: 'problem', problems, mailed: await mail(env, problems) };
+  return { status: 'problem', problems, mailed: await mail(env, problems, SUBJECT_STOPPED) };
 }
 
-async function mail(env: BackupWatchdogEnv, problems: string[]): Promise<boolean> {
+async function mail(env: BackupWatchdogEnv, problems: string[], subject: string): Promise<boolean> {
   if (!env.EMAIL) return false;
   if (!validAddress(env.BACKUP_ALERT_TO) || !validAddress(env.BACKUP_ALERT_FROM)) {
     if (env.BACKUP_ALERT_TO !== undefined || env.BACKUP_ALERT_FROM !== undefined) console.warn('Backup watchdog: BACKUP_ALERT_TO or BACKUP_ALERT_FROM is not a valid address; no mail sent');
@@ -81,7 +83,7 @@ async function mail(env: BackupWatchdogEnv, problems: string[]): Promise<boolean
     await env.EMAIL.send({
       from: env.BACKUP_ALERT_FROM.trim(),
       to: env.BACKUP_ALERT_TO.trim(),
-      subject: 'Stanchion backup watchdog: backup looks stopped',
+      subject,
       text: [...problems, '', 'This check runs once a day and repeats until the backup runs cleanly again.'].join('\n'),
     });
     return true;
